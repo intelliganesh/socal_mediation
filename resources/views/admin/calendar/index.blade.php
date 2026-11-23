@@ -55,9 +55,10 @@
                 <div class="mt-3 grid max-h-44 gap-2 overflow-y-auto pr-1">
                     @foreach($items as $consultation)
                         @php($theme = $applicationTheme($consultation->application))
-                        <a class="rounded-lg border-l-4 p-3 text-sm font-bold {{ $theme }}" href="{{ route('admin.consultations.show', $consultation) }}">
-                            <span class="block">{{ $consultation->starts_at->format('g:i A') }}</span>
-                            <span class="mt-1 block">{{ $consultation->type->name }}</span>
+                        @php($isCancelled = $consultation->status === 'cancelled')
+                        <a @class(['rounded-lg border-l-4 p-3 text-sm font-bold', $theme, 'opacity-60' => $isCancelled]) href="{{ route('admin.consultations.show', $consultation) }}" data-consultation-status="{{ $consultation->status }}">
+                            <span @class(['block', 'line-through decoration-2' => $isCancelled])>{{ $consultation->starts_at->format('g:i A') }}</span>
+                            <span @class(['mt-1 block', 'line-through decoration-2' => $isCancelled])>{{ $consultation->type->name }}</span>
                         </a>
                     @endforeach
                 </div>
@@ -82,9 +83,10 @@
                 <div class="max-h-40 overflow-y-auto pr-1">
                     @foreach($dayConsultations as $consultation)
                         @php($theme = $applicationTheme($consultation->application))
-                        <a class="mb-2 block rounded-lg border-l-4 p-2 text-xs font-bold {{ $theme }}" href="{{ route('admin.consultations.show', $consultation) }}">
-                            <span class="block">{{ $consultation->starts_at->format('g:i A') }}</span>
-                            <span class="block truncate">{{ $consultation->type->name }}</span>
+                        @php($isCancelled = $consultation->status === 'cancelled')
+                        <a @class(['mb-2 block rounded-lg border-l-4 p-2 text-xs font-bold', $theme, 'opacity-60' => $isCancelled]) href="{{ route('admin.consultations.show', $consultation) }}" data-consultation-status="{{ $consultation->status }}">
+                            <span @class(['block', 'line-through decoration-2' => $isCancelled])>{{ $consultation->starts_at->format('g:i A') }}</span>
+                            <span @class(['block truncate', 'line-through decoration-2' => $isCancelled])>{{ $consultation->type->name }}</span>
                         </a>
                     @endforeach
                 </div>

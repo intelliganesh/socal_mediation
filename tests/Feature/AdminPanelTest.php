@@ -644,6 +644,25 @@ class AdminPanelTest extends TestCase
             ->assertViewHas('consultations', fn ($consultations) => $consultations->pluck('booking_number')->all() === ['FILTER-CANCELLED-001']);
     }
 
+    public function test_cancelled_consultation_text_is_struck_out_in_calendar(): void
+    {
+        $this->seed();
+
+        $admin = User::where('email', 'admin@socal.test')->firstOrFail();
+        $consultation = Consultation::query()->firstOrFail();
+        $consultation->update([
+            'status' => 'cancelled',
+            'starts_at' => now()->startOfMonth()->addDays(5)->setTime(9, 0),
+            'ends_at' => now()->startOfMonth()->addDays(5)->setTime(10, 0),
+        ]);
+
+        $this->actingAs($admin)
+            ->get(route('admin.calendar.index', ['month' => now()->format('Y-m')]))
+            ->assertOk()
+            ->assertSee('data-consultation-status="cancelled"', false)
+            ->assertSee('line-through decoration-2', false);
+    }
+
     public function test_calendar_sync_pushes_future_consultations_and_deletes_stale_outlook_events(): void
     {
         $this->seed();
