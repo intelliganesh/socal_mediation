@@ -74,6 +74,9 @@ return [
 
     'timezone' => env('APP_TIMEZONE', 'UTC'),
 
+    // Unpaid bookings older than this are listed on the admin dashboard for follow-up.
+    'unpaid_booking_report_hours' => (int) env('UNPAID_BOOKING_REPORT_HOURS', 24),
+
     'booking_timezone' => env('BOOKING_TIMEZONE', env('APP_TIMEZONE', 'America/Los_Angeles')),
 
     'booking_day_start' => env('BOOKING_DAY_START', '09:00'),

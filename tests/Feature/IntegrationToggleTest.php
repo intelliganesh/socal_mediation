@@ -265,4 +265,46 @@ class IntegrationToggleTest extends TestCase
             $this->assertStringStartsWith('SMC-CONSULTATION', $payload['singleValueExtendedProperties'][0]['value']);
         }
     }
+
+    public function test_outlook_event_payloads_include_the_correct_client_name_and_phone(): void
+    {
+        $this->seed();
+
+        $outlook = app(OutlookCalendarClient::class);
+        $consultation = Consultation::with('type')
+            ->where('booking_number', 'SAMPLE-04')
+            ->firstOrFail();
+        $consultation->update([
+            'primary_first_name' => 'Primary',
+            'primary_last_name' => 'Client',
+            'primary_phone_country' => '+1',
+            'primary_phone' => '(555) 010-4400',
+        ]);
+
+        $consultationBody = $outlook->consultationEventPayload($consultation->refresh())['body']['content'];
+
+        $this->assertStringContainsString('Primary Client: Primary Client', $consultationBody);
+        $this->assertStringContainsString('Phone: +1 (555) 010-4400', $consultationBody);
+
+        $freeIntro = Consultation::with(['type', 'participants'])
+            ->where('booking_number', 'SAMPLE-01')
+            ->firstOrFail();
+        $participant = $freeIntro->participants->firstOrFail();
+        $participant->update([
+            'first_name' => 'Intro',
+            'last_name' => 'Caller',
+            'phone_country' => '+1',
+            'phone' => '(555) 010-1500',
+            'scheduled_starts_at' => $freeIntro->starts_at,
+            'scheduled_ends_at' => $freeIntro->ends_at,
+            'scheduled_timezone' => $freeIntro->timezone,
+        ]);
+
+        $participantBody = $outlook->participantSlotEventPayload(
+            $participant->refresh()->load('consultation.type')
+        )['body']['content'];
+
+        $this->assertStringContainsString('Client: Intro Caller', $participantBody);
+        $this->assertStringContainsString('Phone: +1 (555) 010-1500', $participantBody);
+    }
 }

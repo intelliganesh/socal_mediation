@@ -5,10 +5,13 @@ namespace App\Services;
 use App\Models\Consultation;
 use App\Services\Integrations\OutlookCalendarClient;
 use App\Services\Integrations\ZoomClient;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 
 class ConsultationRescheduleService
 {
+    private const FREE_INTRO_SLUG = 'socal-free-intro-call';
+
     public function __construct(
         private readonly AvailabilityService $availability,
         private readonly ZoomClient $zoom,
@@ -18,87 +21,207 @@ class ConsultationRescheduleService
         private readonly BookingDateTimeService $bookingDateTimes,
         private readonly RescheduleNotificationService $rescheduleNotifications,
         private readonly AdminNewConsultationNotificationService $adminNotifications,
+        private readonly BookingLockService $bookingLocks,
     ) {}
 
     public function reschedule(Consultation $consultation, array $data, string $source = 'api_reschedule'): Consultation
     {
-        if (in_array($consultation->status, ['draft', 'cancelled', 'completed'], true)) {
-            throw new \DomainException('Only active bookings can be rescheduled.');
-        }
-
         [$startsAt, $timezone] = $this->bookingDateTimes->startsAtFromRequest($data['starts_at']);
-        $type = $consultation->type;
         $professionalId = $data['professional_id'] ?? $consultation->professional_id;
+        $oldStartsAt = $consultation->starts_at?->toImmutable();
+        $oldEndsAt = $consultation->ends_at?->toImmutable();
 
-        $this->availability->assertAvailable(
-            $type,
+        $consultation = $this->reserveSlot(
+            $consultation,
             $startsAt,
-            $professionalId,
-            $consultation->id,
-            checkLiveOutlook: true,
+            ['draft', 'cancelled', 'completed'],
+            'Only active bookings can be rescheduled.',
+            ['professional_id' => $professionalId, 'timezone' => $timezone],
         );
 
-        return DB::transaction(function () use ($consultation, $startsAt, $timezone, $type, $professionalId, $source) {
-            $oldStartsAt = $consultation->starts_at?->toIso8601String();
-            $oldEndsAt = $consultation->ends_at?->toIso8601String();
-            $oldStartsAtDate = $consultation->starts_at?->toImmutable();
-
-            $consultation->update([
-                'professional_id' => $professionalId,
-                'starts_at' => $startsAt,
-                'ends_at' => $startsAt->addMinutes($type->duration_minutes),
+        $consultation->integrationLogs()->create([
+            'provider' => 'api',
+            'action' => $source,
+            'status' => 'rescheduled',
+            'request_payload' => [
+                'old_starts_at' => $oldStartsAt?->toIso8601String(),
+                'old_ends_at' => $oldEndsAt?->toIso8601String(),
+                'starts_at' => $startsAt->toIso8601String(),
                 'timezone' => $timezone,
-                'status' => $this->statusAfterReschedule($consultation),
-            ]);
+                'professional_id' => $professionalId,
+            ],
+            'message' => 'Consultation rescheduled.',
+        ]);
 
-            $consultation->integrationLogs()->create([
-                'provider' => 'api',
-                'action' => $source,
-                'status' => 'rescheduled',
-                'request_payload' => [
-                    'old_starts_at' => $oldStartsAt,
-                    'old_ends_at' => $oldEndsAt,
-                    'starts_at' => $startsAt->toIso8601String(),
-                    'timezone' => $timezone,
-                    'professional_id' => $professionalId,
-                ],
-                'message' => 'Consultation rescheduled.',
-            ]);
+        // The new time is saved from here on, so a failed email or calendar call must not report the reschedule as failed.
+        $consultation->load(['type', 'participants', 'questionnaireSubmissions']);
 
-            $rescheduledConsultation = $consultation->refresh()->load(['type', 'participants', 'questionnaireSubmissions']);
-
-            if ($this->questionnaires->isReadyForMeetingRelease($rescheduledConsultation)) {
-                if ($rescheduledConsultation->consultation_mode === 'online') {
-                    $this->regenerateZoomLink($rescheduledConsultation, $source);
-                } else {
-                    $this->rescheduleNotifications->sendReadyConfirmation($rescheduledConsultation, $source);
-                    $rescheduledConsultation->update(['status' => 'scheduled']);
-                }
-
-                $this->recreateOutlookEvent($consultation->refresh()->load(['type', 'professional']), $source);
+        if ($this->questionnaires->isReadyForMeetingRelease($consultation)) {
+            if ($consultation->consultation_mode === 'online') {
+                $this->regenerateZoomLink($consultation, $source);
             } else {
-                $this->clearZoomLink($consultation->refresh(), $source);
-                $this->rescheduleNotifications->sendPendingNextSteps($consultation->refresh(), $source);
-
-                $consultation->integrationLogs()->create([
-                    'provider' => 'zoom',
-                    'action' => $source.'_zoom_link',
-                    'status' => 'skipped',
-                    'message' => 'Zoom link regeneration was skipped because required questionnaire steps are not complete.',
-                ]);
-
-                $consultation->integrationLogs()->create([
-                    'provider' => 'outlook',
-                    'action' => $source.'_outlook_sync',
-                    'status' => 'skipped',
-                    'message' => 'Outlook sync was skipped because required questionnaire steps are not complete.',
-                ]);
+                $this->rescheduleNotifications->sendReadyConfirmation($consultation, $source);
+                $consultation->update(['status' => 'scheduled']);
             }
 
-            $this->adminNotifications->sendForReschedule($consultation->refresh(), $oldStartsAtDate, $startsAt);
+            $this->recreateOutlookEvent($consultation->refresh()->load(['type', 'professional']), $source);
+        } else {
+            $this->moveTrackedOutlookEvent($consultation, $source.'_outlook_sync');
+            $this->clearZoomLink($consultation->refresh(), $source);
+            $this->attemptNotification(
+                $consultation,
+                $source.'_next_steps',
+                fn () => $this->rescheduleNotifications->sendPendingNextSteps($consultation->refresh(), $source)
+            );
 
-            return $consultation->refresh()->load(['type', 'professional', 'participants', 'paymentRequests', 'questionnaireSubmissions']);
+            $consultation->integrationLogs()->create([
+                'provider' => 'zoom',
+                'action' => $source.'_zoom_link',
+                'status' => 'skipped',
+                'message' => 'Zoom link regeneration was skipped because required questionnaire steps are not complete.',
+            ]);
+        }
+
+        $this->attemptNotification(
+            $consultation,
+            'admin_consultation_rescheduled',
+            fn () => $this->adminNotifications->sendForReschedule($consultation->refresh(), $oldStartsAt, $startsAt)
+        );
+
+        return $consultation->refresh()->load(['type', 'professional', 'participants', 'paymentRequests', 'questionnaireSubmissions']);
+    }
+
+    /**
+     * Moves a booking to a new time. The availability check and the save happen under the same
+     * lock, so no other booking can take the slot in between.
+     */
+    public function reserveSlot(
+        Consultation $consultation,
+        CarbonImmutable $startsAt,
+        array $lockedStatuses,
+        string $lockedMessage,
+        array $attributes = [],
+    ): Consultation {
+        $this->assertCanMove($consultation, $lockedStatuses, $lockedMessage);
+        $type = $consultation->type;
+        $previousStart = $consultation->getRawOriginal('starts_at');
+
+        return $this->bookingLocks->forDay($startsAt, function () use ($consultation, $startsAt, $type, $previousStart, $lockedStatuses, $lockedMessage, $attributes) {
+            $this->availability->assertAvailable(
+                $type,
+                $startsAt,
+                $attributes['professional_id'] ?? $consultation->professional_id,
+                $consultation->id,
+                checkLiveOutlook: true,
+            );
+
+            return DB::transaction(function () use ($consultation, $startsAt, $type, $previousStart, $lockedStatuses, $lockedMessage, $attributes) {
+                $consultation = Consultation::query()->lockForUpdate()->findOrFail($consultation->id);
+                $this->assertCanMove($consultation, $lockedStatuses, $lockedMessage);
+
+                if ($consultation->getRawOriginal('starts_at') !== $previousStart) {
+                    throw new \DomainException('This booking was changed by another request. Please refresh and try again.');
+                }
+
+                $endsAt = $startsAt->addMinutes($type->duration_minutes);
+
+                $consultation->update($attributes + [
+                    'starts_at' => $startsAt,
+                    'ends_at' => $endsAt,
+                    'status' => $this->statusAfterReschedule($consultation),
+                ]);
+
+                if ($type->slug === self::FREE_INTRO_SLUG) {
+                    // The primary client's own call slot is stored separately and also blocks the calendar.
+                    $consultation->participants()
+                        ->where('is_primary', true)
+                        ->where('scheduling_status', 'scheduled')
+                        ->first()
+                        ?->update([
+                            'scheduled_starts_at' => $startsAt,
+                            'scheduled_ends_at' => $endsAt,
+                        ]);
+                }
+
+                return $consultation->refresh();
+            });
         });
+    }
+
+    /**
+     * Makes a cancelled, completed or draft booking active again, only if its slot is still free.
+     */
+    public function reclaimSlot(Consultation $consultation, string $status): void
+    {
+        $startsAt = $this->storedDateTime($consultation, 'starts_at');
+        $endsAt = $this->storedDateTime($consultation, 'ends_at');
+
+        if ($startsAt === null || $endsAt === null || $endsAt->isPast()) {
+            return;
+        }
+
+        $this->bookingLocks->forDay($startsAt, function () use ($consultation, $status, $startsAt, $endsAt) {
+            $this->availability->assertNoOverlap(
+                $startsAt,
+                $endsAt,
+                $consultation->professional_id,
+                $consultation->id,
+                checkLiveOutlook: true,
+            );
+
+            $consultation->update(['status' => $status]);
+        });
+    }
+
+    /** Moves the hold already in Outlook to the booking's new time. Failures are logged; the scheduled sync retries. */
+    public function moveTrackedOutlookEvent(Consultation $consultation, string $action): void
+    {
+        $log = [
+            'provider' => 'outlook',
+            'action' => $action,
+            'status' => 'skipped',
+            'message' => 'Outlook sync was skipped because required questionnaire steps are not complete.',
+        ];
+
+        if (config('services.outlook.enabled')) {
+            try {
+                if ($this->outlook->refreshTrackedConsultationEvent($consultation->refresh(), $action) !== null) {
+                    $log = ['status' => 'synced', 'message' => 'Outlook hold moved to the new booking time.'] + $log;
+                }
+            } catch (\Throwable $exception) {
+                $log = ['status' => 'failed', 'message' => $exception->getMessage()] + $log;
+            }
+        }
+
+        $consultation->integrationLogs()->create($log);
+    }
+
+    private function assertCanMove(Consultation $consultation, array $lockedStatuses, string $message): void
+    {
+        if (in_array($consultation->status, $lockedStatuses, true)) {
+            throw new \DomainException($message);
+        }
+    }
+
+    private function storedDateTime(Consultation $consultation, string $attribute): ?CarbonImmutable
+    {
+        $value = $consultation->getRawOriginal($attribute);
+
+        return filled($value) ? CarbonImmutable::parse($value, config('app.booking_timezone')) : null;
+    }
+
+    private function attemptNotification(Consultation $consultation, string $action, \Closure $send): void
+    {
+        try {
+            $send();
+        } catch (\Throwable $exception) {
+            $consultation->integrationLogs()->create([
+                'provider' => 'mail',
+                'action' => $action,
+                'status' => 'failed',
+                'message' => 'Reschedule email failed: '.$exception->getMessage(),
+            ]);
+        }
     }
 
     private function regenerateZoomLink(Consultation $consultation, string $source): void
@@ -195,14 +318,20 @@ class ConsultationRescheduleService
         }
 
         try {
-            $outlookEvent = $this->outlook->recreateConsultationEvent($consultation, $source.'_outlook_sync');
+            if ($consultation->type->slug === self::FREE_INTRO_SLUG) {
+                $primary = $consultation->participants()->where('is_primary', true)->first();
+                $outlookEvent = $primary ? $this->outlook->syncParticipantSlot($primary, $source.'_outlook_sync') : null;
+                $this->outlook->refreshTrackedConsultationEvent($consultation, $source.'_outlook_sync');
+            } else {
+                $outlookEvent = $this->outlook->recreateConsultationEvent($consultation, $source.'_outlook_sync');
+            }
 
             $consultation->integrationLogs()->create([
                 'provider' => 'outlook',
                 'action' => $source.'_outlook_sync',
                 'status' => 'synced',
                 'request_payload' => $this->outlook->consultationEventPayload($consultation),
-                'response_payload' => $outlookEvent->metadata['outlook_response'] ?? $outlookEvent->metadata,
+                'response_payload' => $outlookEvent?->metadata['outlook_response'] ?? $outlookEvent?->metadata,
                 'message' => 'Outlook event recreated after reschedule.',
             ]);
         } catch (\Throwable $exception) {

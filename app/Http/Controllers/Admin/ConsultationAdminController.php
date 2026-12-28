@@ -2,19 +2,21 @@
 
 namespace App\Http\Controllers\Admin;
 
+use App\Exceptions\OutlookAvailabilityUnavailableException;
 use App\Http\Controllers\Controller;
+use App\Jobs\ProcessConsultationCancellation;
 use App\Models\Consultation;
 use App\Models\ConsultationParticipant;
+use App\Models\ExternalCalendarEvent;
 use App\Models\IntegrationLog;
 use App\Models\PaymentRequest;
 use App\Models\QuestionnaireSubmission;
-use App\Services\AdminCancellationNotificationService;
 use App\Services\AdminConclusionNotificationService;
 use App\Services\AdminNewConsultationNotificationService;
 use App\Services\AdminPaymentNotificationService;
 use App\Services\AdminZoomNotificationService;
-use App\Services\AvailabilityService;
 use App\Services\BookingFinalizer;
+use App\Services\ConsultationRescheduleService;
 use App\Services\Integrations\OutlookCalendarClient;
 use App\Services\Integrations\ZoomClient;
 use App\Services\PaymentReconciliationService;
@@ -30,7 +32,7 @@ class ConsultationAdminController extends Controller
     public function index(Request $request)
     {
         $user = $request->user();
-        $selectedApplication = $user->isGlobalAdmin()
+        $selectedApplication = $user->hasAllApplicationAccess()
             ? $request->query('application')
             : $user->application;
 
@@ -215,7 +217,7 @@ class ConsultationAdminController extends Controller
         return back()->with('status', 'Zoom meeting link regenerated.');
     }
 
-    public function cancel(Consultation $consultation, OutlookCalendarClient $outlook, AdminCancellationNotificationService $cancellations)
+    public function cancel(Consultation $consultation)
     {
         $this->authorizeConsultation($consultation);
         $oldStatus = $consultation->status;
@@ -230,24 +232,8 @@ class ConsultationAdminController extends Controller
             'message' => 'Consultation cancelled from admin panel.',
         ]);
 
-        if (config('services.outlook.enabled')) {
-            try {
-                $outlook->deleteConsultationEvent($consultation);
-                $sync = $outlook->syncAllConsultations();
-                $consultation->integrationLogs()->create([
-                    'provider' => 'outlook',
-                    'action' => 'automatic_cancel_delete',
-                    'status' => 'deleted',
-                    'response_payload' => $sync,
-                    'message' => 'Outlook event deleted and all consultation events reconciled after cancellation.',
-                ]);
-            } catch (\DomainException|\RuntimeException $exception) {
-                return back()->with('error', 'Consultation cancelled, but Outlook event deletion failed: '.$exception->getMessage());
-            }
-        }
-
         if ($oldStatus !== 'cancelled') {
-            $cancellations->sendCancellation($consultation->refresh());
+            $this->finishCancellation($consultation);
         }
 
         return back()->with('status', 'Consultation cancelled.');
@@ -256,7 +242,7 @@ class ConsultationAdminController extends Controller
     public function reschedule(
         Request $request,
         Consultation $consultation,
-        AvailabilityService $availability,
+        ConsultationRescheduleService $rescheduler,
         OutlookCalendarClient $outlook,
         ZoomClient $zoom,
         AdminZoomNotificationService $zoomNotifications,
@@ -271,28 +257,23 @@ class ConsultationAdminController extends Controller
 
         $timezone = $consultation->timezone ?: config('app.booking_timezone');
         $startsAt = CarbonImmutable::createFromFormat('Y-m-d\TH:i', $data['starts_at'], $timezone);
-        $type = $consultation->type;
+        $completedMessage = 'Completed consultations cannot be rescheduled.';
 
         if ($consultation->status === 'completed') {
-            return back()->withInput()->with('error', 'Completed consultations cannot be rescheduled.');
+            return back()->withInput()->with('error', $completedMessage);
         }
 
         if ($consultation->type?->slug === 'socal-free-intro-call') {
             return back()->withInput()->with('error', 'Free 15-Min Intro Call bookings cannot be rescheduled from the admin panel.');
         }
 
+        $oldStartsAt = $consultation->starts_at?->toImmutable();
+
         try {
-            $availability->assertAvailable($type, $startsAt, $consultation->professional_id, $consultation->id);
-        } catch (\DomainException $exception) {
+            $consultation = $rescheduler->reserveSlot($consultation, $startsAt, ['completed'], $completedMessage);
+        } catch (\DomainException|OutlookAvailabilityUnavailableException $exception) {
             return back()->withInput()->with('error', $exception->getMessage());
         }
-
-        $oldStartsAt = $consultation->starts_at?->toImmutable();
-        $consultation->update([
-            'starts_at' => $startsAt,
-            'ends_at' => $startsAt->addMinutes($type->duration_minutes),
-            'status' => $this->statusAfterReschedule($consultation, $questionnaires),
-        ]);
 
         $consultation->integrationLogs()->create([
             'provider' => 'admin',
@@ -377,19 +358,14 @@ class ConsultationAdminController extends Controller
                     'action' => 'automatic_reschedule_sync',
                     'status' => 'synced',
                     'request_payload' => $outlook->consultationEventPayload($syncedConsultation),
-                    'response_payload' => $outlookEvent->metadata['outlook_response'] ?? $outlookEvent->metadata,
+                    'response_payload' => $outlookEvent?->metadata['outlook_response'] ?? $outlookEvent?->metadata,
                     'message' => 'Booking synced to Outlook after reschedule.',
                 ]);
             } catch (\DomainException|\RuntimeException $exception) {
                 return back()->with('error', 'Consultation rescheduled, but Outlook sync failed: '.$exception->getMessage());
             }
         } elseif (config('services.outlook.enabled')) {
-            $consultation->integrationLogs()->create([
-                'provider' => 'outlook',
-                'action' => 'automatic_reschedule_sync',
-                'status' => 'skipped',
-                'message' => 'Outlook sync was skipped because required questionnaire steps are not complete.',
-            ]);
+            $rescheduler->moveTrackedOutlookEvent($consultation, 'automatic_reschedule_sync');
         }
 
         $adminNotifications->sendForReschedule($consultation->refresh(), $oldStartsAt, $startsAt);
@@ -397,10 +373,9 @@ class ConsultationAdminController extends Controller
         return back()->with('status', 'Consultation rescheduled.'.($zoomMailWarning ?? ''));
     }
 
-    public function syncOutlook(Consultation $consultation, OutlookCalendarClient $outlook, PaymentReconciliationService $payments)
+    public function syncOutlook(Consultation $consultation, OutlookCalendarClient $outlook)
     {
         $this->authorizeConsultation($consultation);
-        $payments->syncConsultation($consultation);
 
         if ($consultation->starts_at === null || $consultation->ends_at === null) {
             return back()->with('status', 'Schedule this booking before syncing it to Outlook.');
@@ -408,22 +383,21 @@ class ConsultationAdminController extends Controller
 
         try {
             $syncedConsultation = $consultation->load(['type', 'professional']);
-            $outlookEvent = $outlook->syncConsultation($syncedConsultation);
+            $sync = $outlook->syncBooking($syncedConsultation, 'manual_booking_sync');
         } catch (\DomainException|\RuntimeException $exception) {
             return back()->with('error', $exception->getMessage());
         }
 
-        if ($outlookEvent === null) {
-            $sync = $outlook->syncAllConsultations();
+        if ($sync['synced'] === 0) {
             $consultation->integrationLogs()->create([
                 'provider' => 'outlook',
                 'action' => 'manual_booking_sync',
                 'status' => 'deleted',
-                'response_payload' => $sync,
-                'message' => 'Inactive consultation event removed and all Outlook events reconciled.',
+                'response_payload' => ['synced' => 0, 'deleted' => $sync['deleted']],
+                'message' => 'Inactive consultation has no Outlook event; any old event was removed.',
             ]);
 
-            return back()->with('status', 'This consultation is inactive. Its Outlook event was removed and all events were synced.');
+            return back()->with('status', 'This consultation is inactive. Its Outlook event was removed.');
         }
 
         $consultation->integrationLogs()->create([
@@ -431,7 +405,7 @@ class ConsultationAdminController extends Controller
             'action' => 'manual_booking_sync',
             'status' => 'synced',
             'request_payload' => $outlook->consultationEventPayload($syncedConsultation),
-            'response_payload' => $outlookEvent->metadata['outlook_response'] ?? $outlookEvent->metadata,
+            'response_payload' => $sync['event']?->metadata['outlook_response'] ?? $sync['event']?->metadata ?? ['synced' => $sync['synced']],
             'message' => 'Booking synced to Outlook from admin panel.',
         ]);
 
@@ -443,9 +417,9 @@ class ConsultationAdminController extends Controller
         Consultation $consultation,
         OutlookCalendarClient $outlook,
         AdminConclusionNotificationService $conclusions,
-        AdminCancellationNotificationService $cancellations,
         BookingFinalizer $finalizer,
-        QuestionnaireWorkflowService $questionnaires
+        QuestionnaireWorkflowService $questionnaires,
+        ConsultationRescheduleService $rescheduler
     ) {
         $this->authorizeConsultation($consultation);
         $data = $request->validate([
@@ -457,6 +431,16 @@ class ConsultationAdminController extends Controller
         $oldPaymentStatus = $consultation->payment_status;
         $paymentBecamePaid = $oldPaymentStatus !== 'paid' && $data['payment_status'] === 'paid';
         $isTerminalStatus = in_array($data['status'], ['completed', 'cancelled'], true);
+
+        if (! in_array($oldStatus, Consultation::BLOCKING_STATUSES, true)
+            && in_array($data['status'], Consultation::BLOCKING_STATUSES, true)) {
+            try {
+                $rescheduler->reclaimSlot($consultation, $data['status']);
+            } catch (\DomainException|OutlookAvailabilityUnavailableException $exception) {
+                return back()->with('error', 'Statuses were not updated. '.$exception->getMessage());
+            }
+        }
+
         $shouldNormalizePaidStatus = ! $isTerminalStatus
             && $data['payment_status'] === 'paid'
             && in_array($data['status'], ['pending', 'payment_pending'], true);
@@ -522,15 +506,17 @@ class ConsultationAdminController extends Controller
         $statusChanged = $oldStatus !== $resolvedStatus
             || $oldPaymentStatus !== $data['payment_status'];
 
-        if ($statusChanged && config('services.outlook.enabled')) {
+        $statusBecameCancelled = $oldStatus !== 'cancelled' && $resolvedStatus === 'cancelled';
+
+        if ($statusChanged && ! $statusBecameCancelled && config('services.outlook.enabled')) {
             try {
-                $sync = $outlook->syncAllConsultations();
+                $sync = $outlook->syncBooking($consultation->refresh(), 'automatic_status_change_sync');
                 $consultation->integrationLogs()->create([
                     'provider' => 'outlook',
                     'action' => 'automatic_status_change_sync',
                     'status' => 'synced',
-                    'response_payload' => $sync,
-                    'message' => 'All Outlook consultation events reconciled after a status change.',
+                    'response_payload' => ['synced' => $sync['synced'], 'deleted' => $sync['deleted']],
+                    'message' => 'Outlook updated for this booking after a status change.',
                 ]);
             } catch (\DomainException|\RuntimeException $exception) {
                 return back()->with('error', 'Statuses updated, but Outlook sync failed: '.$exception->getMessage());
@@ -541,25 +527,25 @@ class ConsultationAdminController extends Controller
             $conclusions->sendConclusion($consultation->refresh());
         }
 
-        if ($oldStatus !== 'cancelled' && $resolvedStatus === 'cancelled') {
-            $cancellations->sendCancellation($consultation->refresh());
+        if ($statusBecameCancelled) {
+            $this->finishCancellation($consultation);
         }
 
         return back()->with('status', 'Consultation statuses updated.');
     }
 
-    private function statusAfterReschedule(Consultation $consultation, QuestionnaireWorkflowService $questionnaires): string
+    /**
+     * Frees the slot at once. Removing the Outlook event and emailing the client take several
+     * seconds, so they are queued; the scheduler processes the queue every minute.
+     */
+    private function finishCancellation(Consultation $consultation): void
     {
-        if (($consultation->status === 'scheduled' || filled($consultation->zoom_join_url))
-            && $questionnaires->isReadyForMeetingRelease($consultation)) {
-            return 'scheduled';
-        }
+        ExternalCalendarEvent::query()
+            ->where('provider', 'outlook')
+            ->where('metadata->consultation_uuid', $consultation->id)
+            ->update(['is_busy' => false]);
 
-        if ($consultation->payment_status === 'paid') {
-            return 'paid';
-        }
-
-        return 'payment_pending';
+        ProcessConsultationCancellation::dispatch($consultation->id);
     }
 
     private function authorizeConsultation(Consultation $consultation): void

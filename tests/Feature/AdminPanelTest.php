@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Jobs\ProcessConsultationCancellation;
 use App\Mail\AdminConsultationRescheduledMail;
 use App\Mail\ConsultationCancellationMail;
 use App\Mail\ConsultationConclusionMail;
@@ -23,6 +24,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Queue;
 use Tests\TestCase;
 
 class AdminPanelTest extends TestCase
@@ -61,7 +63,7 @@ class AdminPanelTest extends TestCase
         }
     }
 
-    public function test_admin_panel_links_to_api_documentation(): void
+    public function test_admin_panel_no_longer_links_to_api_documentation(): void
     {
         $this->seed();
 
@@ -70,8 +72,9 @@ class AdminPanelTest extends TestCase
         $this->actingAs($admin)
             ->get('/admin')
             ->assertOk()
-            ->assertSee('API Documentation')
-            ->assertSee('/api/documentation');
+            // The API Documentation menu link was removed on purpose.
+            ->assertDontSee('API Documentation')
+            ->assertDontSee('/api/documentation');
     }
 
     public function test_global_admin_can_manage_application_scoped_users(): void
@@ -92,6 +95,7 @@ class AdminPanelTest extends TestCase
                 'email' => 'legal.admin@example.com',
                 'password' => 'password123',
                 'password_confirmation' => 'password123',
+                'role' => 'admin',
                 'application' => 'legal',
             ])
             ->assertRedirect(route('admin.users.index'));
@@ -103,7 +107,7 @@ class AdminPanelTest extends TestCase
         ]);
     }
 
-    public function test_scoped_admin_cannot_access_user_management(): void
+    public function test_scoped_admin_can_manage_users_only_for_their_application(): void
     {
         $this->seed();
 
@@ -117,7 +121,25 @@ class AdminPanelTest extends TestCase
 
         $this->actingAs($user)
             ->get(route('admin.users.index'))
-            ->assertForbidden();
+            ->assertOk()
+            ->assertSee('Users');
+
+        $this->actingAs($user)
+            ->post(route('admin.users.store'), [
+                'name' => 'Scoped User',
+                'email' => 'scoped.user@example.com',
+                'password' => 'password123',
+                'password_confirmation' => 'password123',
+                'role' => 'user',
+                'application' => 'legal',
+            ])
+            ->assertRedirect(route('admin.users.index'));
+
+        $this->assertDatabaseHas('users', [
+            'email' => 'scoped.user@example.com',
+            'role' => 'user',
+            'application' => 'socal',
+        ]);
     }
 
     public function test_global_admin_can_manage_new_consultation_notification_settings(): void
@@ -129,7 +151,7 @@ class AdminPanelTest extends TestCase
         $this->actingAs($admin)
             ->get(route('admin.settings.edit'))
             ->assertOk()
-            ->assertSee('Send email when a new consultation request is created')
+            ->assertSee('Send admin consultation notifications')
             ->assertSee('Notification Recipients');
 
         $this->actingAs($admin)
@@ -149,7 +171,7 @@ class AdminPanelTest extends TestCase
         ], AppSetting::where('key', 'admin_new_consultation_notifications')->firstOrFail()->value);
     }
 
-    public function test_scoped_admin_cannot_access_settings(): void
+    public function test_scoped_admin_can_access_settings(): void
     {
         $this->seed();
 
@@ -163,7 +185,66 @@ class AdminPanelTest extends TestCase
 
         $this->actingAs($user)
             ->get(route('admin.settings.edit'))
-            ->assertForbidden();
+            ->assertOk();
+    }
+
+    public function test_user_role_has_full_booking_operations_but_no_admin_only_sections(): void
+    {
+        $this->seed();
+
+        $user = User::create([
+            'name' => 'Legal User',
+            'email' => 'legal.user@example.com',
+            'password' => 'password123',
+            'role' => 'user',
+            'application' => 'legal',
+        ]);
+        $consultation = Consultation::where('booking_number', 'SAMPLE-08')->firstOrFail();
+
+        $this->actingAs($user)->get(route('admin.dashboard'))->assertOk()
+            ->assertSee('Consultations')
+            ->assertSee('Calendar')
+            ->assertDontSee('Website Forms')
+            ->assertDontSee(route('admin.users.index'))
+            ->assertDontSee(route('admin.settings.edit'));
+        $this->actingAs($user)->get(route('admin.consultations.index'))->assertOk();
+        $this->actingAs($user)->get(route('admin.consultations.show', $consultation))->assertOk();
+        $this->actingAs($user)->get(route('admin.calendar.index'))->assertOk();
+
+        $this->actingAs($user)
+            ->post(route('admin.consultations.statuses', $consultation), [
+                'status' => $consultation->status,
+                'payment_status' => $consultation->payment_status,
+            ])
+            ->assertRedirect();
+
+        $this->actingAs($user)->get(route('admin.website-forms.index'))->assertForbidden();
+        $this->actingAs($user)->get(route('admin.users.index'))->assertForbidden();
+        $this->actingAs($user)->get(route('admin.settings.edit'))->assertForbidden();
+    }
+
+    public function test_user_role_can_be_given_all_application_access(): void
+    {
+        $this->seed();
+
+        $user = User::create([
+            'name' => 'All Applications User',
+            'email' => 'all.apps.user@example.com',
+            'password' => 'password123',
+            'role' => 'user',
+            'application' => null,
+        ]);
+
+        $this->actingAs($user)
+            ->get(route('admin.consultations.index'))
+            ->assertOk()
+            ->assertSee('SoCal Mediation Center')
+            ->assertSee('Law Office');
+
+        $this->actingAs($user)
+            ->get(route('admin.calendar.index'))
+            ->assertOk()
+            ->assertSee('All Applications');
     }
 
     public function test_scoped_admin_only_sees_assigned_application_data(): void
@@ -376,16 +457,28 @@ class AdminPanelTest extends TestCase
             'services.converge.pin' => 'secret-pin',
         ]);
 
-        Http::fake([
-            'api.demo.convergepay.com/VirtualMerchantDemo/processxml.do' => Http::response(
-                '<txn><ssl_result>0</ssl_result><ssl_result_message>APPROVAL</ssl_result_message><ssl_txn_id>admin-detail-txn</ssl_txn_id></txn>',
-                200
-            ),
-        ]);
-
         $admin = User::where('email', 'admin@socal.test')->firstOrFail();
         $consultation = Consultation::where('booking_number', 'SAMPLE-03')->firstOrFail();
         $paymentIds = $consultation->paymentRequests()->where('status', 'pending')->pluck('id');
+
+        // Converge answers each lookup with that payment's own approved transaction, amount and invoice.
+        Http::fake([
+            'api.demo.convergepay.com/VirtualMerchantDemo/processxml.do' => function ($request) use ($consultation) {
+                preg_match('/<ssl_(?:invoice_number|txn_id)>([^<]+)</', $request->data()['xmldata'], $match);
+                $payment = $consultation->paymentRequests()->get()->first(fn (PaymentRequest $payment) => in_array(
+                    $match[1],
+                    [$payment->metadata['invoice_number'] ?? null, $payment->provider_reference, $payment->id],
+                    true
+                ));
+
+                return Http::response(sprintf(
+                    '<txn><ssl_result>0</ssl_result><ssl_result_message>APPROVAL</ssl_result_message><ssl_transaction_type>SALE</ssl_transaction_type><ssl_approval_code>123456</ssl_approval_code><ssl_txn_id>admin-detail-txn-%s</ssl_txn_id><ssl_amount>%s</ssl_amount><ssl_invoice_number>%s</ssl_invoice_number></txn>',
+                    $payment->id,
+                    number_format($payment->amount_cents / 100, 2, '.', ''),
+                    $payment->metadata['invoice_number'] ?? $payment->provider_reference
+                ), 200);
+            },
+        ]);
 
         $this->assertNotEmpty($paymentIds);
 
@@ -877,6 +970,7 @@ class AdminPanelTest extends TestCase
 
     public function test_calendar_sync_deletes_marked_outlook_event_when_consultation_and_tracking_are_missing(): void
     {
+        config(['services.outlook.sync_owner' => 'admin-panel-tests']);
         config([
             'services.outlook.enabled' => true,
             'services.outlook.tenant_id' => 'tenant-id',
@@ -899,7 +993,7 @@ class AdminPanelTest extends TestCase
                 'body' => ['content' => 'Consultation booking'],
                 'singleValueExtendedProperties' => [[
                     'id' => 'String {66f5a359-4659-4f37-9155-f5af87172f73} Name SMCTrackingId',
-                    'value' => 'SMC-CONSULTATION:'.$missingConsultationId,
+                    'value' => 'SMC-CONSULTATION:'.$missingConsultationId.'|owner='.config('services.outlook.sync_owner'),
                 ]],
             ]]], 200),
             'graph.microsoft.com/v1.0/users/shared%40example.com/calendars/shared-calendar/events/orphan-application-event' => Http::response(null, 204),
@@ -1149,7 +1243,7 @@ class AdminPanelTest extends TestCase
         $this->actingAs($admin)
             ->post(route('admin.consultations.sync-outlook', $consultation))
             ->assertRedirect()
-            ->assertSessionHas('status', 'This consultation is inactive. Its Outlook event was removed and all events were synced.');
+            ->assertSessionHas('status', 'This consultation is inactive. Its Outlook event was removed.');
 
         Http::assertNotSent(fn ($request) => $request->method() === 'POST'
             && str_contains($request->url(), 'graph.microsoft.com')
@@ -1158,8 +1252,8 @@ class AdminPanelTest extends TestCase
             'loggable_type' => Consultation::class,
             'loggable_id' => $consultation->id,
             'provider' => 'outlook',
-            'action' => 'automatic_status_change_sync',
-            'status' => 'synced',
+            'action' => 'automatic_cancel_delete',
+            'status' => 'deleted',
         ]);
     }
 
@@ -1192,6 +1286,7 @@ class AdminPanelTest extends TestCase
 
     public function test_law_office_reschedule_sends_zoom_email_after_questionnaire_is_complete(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
 
@@ -1332,6 +1427,7 @@ class AdminPanelTest extends TestCase
 
     public function test_admin_can_cancel_reschedule_and_regenerate_meeting_link(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
 
         $admin = User::where('email', 'admin@socal.test')->firstOrFail();
@@ -1443,8 +1539,33 @@ class AdminPanelTest extends TestCase
         ]);
     }
 
+    public function test_admin_cancel_returns_before_outlook_and_email_processing(): void
+    {
+        $this->seed();
+        Queue::fake();
+        Mail::fake();
+        Http::fake();
+
+        $admin = User::where('email', 'admin@socal.test')->firstOrFail();
+        $consultation = Consultation::where('booking_number', 'SAMPLE-08')->firstOrFail();
+
+        $this->actingAs($admin)
+            ->post(route('admin.consultations.cancel', $consultation))
+            ->assertRedirect()
+            ->assertSessionHas('status', 'Consultation cancelled.');
+
+        $this->assertSame('cancelled', $consultation->refresh()->status);
+        Queue::assertPushed(
+            ProcessConsultationCancellation::class,
+            fn (ProcessConsultationCancellation $job) => $job->consultationId === $consultation->id
+        );
+        Mail::assertNothingSent();
+        Http::assertNothingSent();
+    }
+
     public function test_reschedule_keeps_zoom_update_when_zoom_email_delivery_fails(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
 
         Mail::shouldReceive('to')
@@ -1597,6 +1718,7 @@ class AdminPanelTest extends TestCase
 
     public function test_reschedule_automatically_syncs_consultation_to_outlook_when_enabled(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         config([
             'services.outlook.enabled' => true,
@@ -1610,6 +1732,7 @@ class AdminPanelTest extends TestCase
         ]);
 
         Http::fake([
+            'graph.microsoft.com/v1.0/users/shared%40example.com/calendars/shared-calendar/calendarView*' => Http::response(['value' => []], 200),
             'login.microsoftonline.com/tenant-id/oauth2/v2.0/token' => Http::response(['access_token' => 'graph-token'], 200),
             'graph.microsoft.com/v1.0/users/shared%40example.com/calendars/shared-calendar/events' => Http::response([
                 'id' => 'rescheduled-shared-outlook-event-id',

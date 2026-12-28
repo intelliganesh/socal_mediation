@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Exceptions\OutlookAvailabilityUnavailableException;
 use App\Exceptions\TimeSlotUnavailableException;
 use App\Models\Consultation;
 use App\Models\ConsultationParticipant;
@@ -12,6 +13,9 @@ use Carbon\CarbonImmutable;
 
 class AvailabilityService
 {
+    /** Days checked live in Outlook before a suggestion is left out. */
+    private const LIVE_SUGGESTION_DAYS = 3;
+
     public function __construct(private readonly OutlookCalendarClient $outlook) {}
 
     public function monthAvailability(ConsultationType $type, string $month, ?int $professionalId = null): array
@@ -52,8 +56,20 @@ class AvailabilityService
             throw new \DomainException('Selected slot has already started.');
         }
 
+        $this->assertNoOverlap($startsAt, $endsAt, $professionalId, $ignoreConsultationId, $ignoreParticipantId, $checkLiveOutlook);
+    }
+
+    /** Checks only for conflicts, not booking hours. */
+    public function assertNoOverlap(
+        CarbonImmutable $startsAt,
+        CarbonImmutable $endsAt,
+        ?int $professionalId = null,
+        ?string $ignoreConsultationId = null,
+        ?int $ignoreParticipantId = null,
+        bool $checkLiveOutlook = false,
+    ): void {
         if ($this->hasOverlap($startsAt, $endsAt, $professionalId, $ignoreConsultationId, $ignoreParticipantId)) {
-            throw new TimeSlotUnavailableException($this->earliestOverlap($startsAt, $endsAt));
+            throw new TimeSlotUnavailableException($this->earliestOverlap($startsAt, $endsAt, $ignoreConsultationId, $ignoreParticipantId));
         }
 
         if ($checkLiveOutlook) {
@@ -65,9 +81,13 @@ class AvailabilityService
         }
     }
 
-    public function earliestOverlap(CarbonImmutable $startsAt, CarbonImmutable $endsAt): ?array
-    {
-        return collect($this->busyIntervalsForDay($startsAt))
+    public function earliestOverlap(
+        CarbonImmutable $startsAt,
+        CarbonImmutable $endsAt,
+        ?string $ignoreConsultationId = null,
+        ?int $ignoreParticipantId = null,
+    ): ?array {
+        return collect($this->busyIntervalsForDay($startsAt, $ignoreConsultationId, $ignoreParticipantId))
             ->filter(fn (array $interval) => $interval['starts_at']->lessThan($endsAt)
                 && $interval['ends_at']->greaterThan($startsAt))
             ->sortBy(fn (array $interval) => $interval['starts_at']->timestamp)
@@ -81,6 +101,7 @@ class AvailabilityService
         array $additionalBusyIntervals = [],
         ?string $ignoreConsultationId = null,
         ?int $ignoreParticipantId = null,
+        bool $checkLiveOutlook = false,
     ): ?CarbonImmutable
     {
         $now = CarbonImmutable::now($after->timezone);
@@ -101,10 +122,14 @@ class AvailabilityService
             $additionalBusyIntervals,
         );
 
+        $liveDaysChecked = 0;
+
         for ($day = $searchStart->startOfDay(); $day->lessThanOrEqualTo($searchEnd); $day = $day->addDay()) {
             if ($day->isSunday()) {
                 continue;
             }
+
+            $liveIntervals = null;
 
             foreach ($this->configuredSlotStarts($type) as $time) {
                 $startsAt = CarbonImmutable::parse($day->toDateString().' '.$time, $day->timezone);
@@ -120,13 +145,48 @@ class AvailabilityService
                         && $interval['ends_at']->greaterThan($startsAt)
                 );
 
-                if (! $hasOverlap) {
+                if ($hasOverlap) {
+                    continue;
+                }
+
+                if (! $checkLiveOutlook) {
+                    return $startsAt;
+                }
+
+                // Outlook may hold events the local copy has not synced yet, so confirm the day live.
+                if ($liveIntervals === null) {
+                    if ($liveDaysChecked++ >= self::LIVE_SUGGESTION_DAYS) {
+                        return null;
+                    }
+
+                    try {
+                        $liveIntervals = $this->outlook->liveBusyIntervals(
+                            $this->dayBoundary($day, 'app.booking_day_start', '09:00'),
+                            $this->dayBoundary($day, 'app.booking_day_end', '17:00'),
+                            $ignoreConsultationId,
+                        );
+                    } catch (OutlookAvailabilityUnavailableException) {
+                        return null;
+                    }
+                }
+
+                $hasLiveOverlap = collect($liveIntervals)->contains(
+                    fn (array $interval) => $interval['starts_at']->lessThan($endsAt)
+                        && $interval['ends_at']->greaterThan($startsAt)
+                );
+
+                if (! $hasLiveOverlap) {
                     return $startsAt;
                 }
             }
         }
 
         return null;
+    }
+
+    private function dayBoundary(CarbonImmutable $day, string $configKey, string $default): CarbonImmutable
+    {
+        return CarbonImmutable::parse($day->toDateString().' '.config($configKey, $default), $day->timezone);
     }
 
     private function daySlots(ConsultationType $type, CarbonImmutable $day, ?int $professionalId): array
@@ -197,7 +257,7 @@ class AvailabilityService
         $endsAtDatabase = $this->databaseDateTime($endsAt);
 
         $booked = Consultation::query()
-            ->whereIn('status', ['payment_pending', 'paid', 'scheduled'])
+            ->whereIn('status', Consultation::BLOCKING_STATUSES)
             ->when($ignoreConsultationId, fn ($query) => $query->whereKeyNot($ignoreConsultationId))
             ->where('starts_at', '<', $endsAtDatabase)
             ->where('ends_at', '>', $startsAtDatabase)
@@ -209,6 +269,7 @@ class AvailabilityService
 
         $participantBooked = ConsultationParticipant::query()
             ->where('scheduling_status', 'scheduled')
+            ->whereHas('consultation', fn ($query) => $query->whereIn('status', Consultation::BLOCKING_STATUSES))
             ->when($ignoreParticipantId, fn ($query) => $query->whereKeyNot($ignoreParticipantId))
             ->where('scheduled_starts_at', '<', $endsAtDatabase)
             ->where('scheduled_ends_at', '>', $startsAtDatabase)
@@ -235,12 +296,12 @@ class AvailabilityService
         return $result;
     }
 
-    private function busyIntervalsForDay(CarbonImmutable $day): array
+    private function busyIntervalsForDay(CarbonImmutable $day, ?string $ignoreConsultationId = null, ?int $ignoreParticipantId = null): array
     {
         $rangeStart = CarbonImmutable::parse($day->toDateString().' '.config('app.booking_day_start', '09:00'), $day->timezone);
         $rangeEnd = CarbonImmutable::parse($day->toDateString().' '.config('app.booking_day_end', '17:00'), $day->timezone);
 
-        return $this->busyIntervalsForRange($rangeStart, $rangeEnd);
+        return $this->busyIntervalsForRange($rangeStart, $rangeEnd, $ignoreConsultationId, $ignoreParticipantId);
     }
 
     private function busyIntervalsForRange(
@@ -254,7 +315,7 @@ class AvailabilityService
         $rangeEndDatabase = $this->databaseDateTime($rangeEnd);
 
         $consultations = Consultation::query()
-            ->whereIn('status', ['payment_pending', 'paid', 'scheduled'])
+            ->whereIn('status', Consultation::BLOCKING_STATUSES)
             ->when($ignoreConsultationId, fn ($query) => $query->whereKeyNot($ignoreConsultationId))
             ->where('starts_at', '<', $rangeEndDatabase)
             ->where('ends_at', '>', $rangeStartDatabase)
@@ -262,6 +323,7 @@ class AvailabilityService
 
         $participantSlots = ConsultationParticipant::query()
             ->where('scheduling_status', 'scheduled')
+            ->whereHas('consultation', fn ($query) => $query->whereIn('status', Consultation::BLOCKING_STATUSES))
             ->when($ignoreParticipantId, fn ($query) => $query->whereKeyNot($ignoreParticipantId))
             ->where('scheduled_starts_at', '<', $rangeEndDatabase)
             ->where('scheduled_ends_at', '>', $rangeStartDatabase)

@@ -3,7 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Services\Integrations\OutlookCalendarClient;
-use App\Services\PaymentReconciliationService;
+use App\Services\OutlookSyncStatus;
 use Illuminate\Console\Command;
 
 class SyncOutlookConsultations extends Command
@@ -12,11 +12,10 @@ class SyncOutlookConsultations extends Command
 
     protected $description = 'Refresh Outlook busy events and sync future application consultations to Outlook.';
 
-    public function handle(OutlookCalendarClient $outlook, PaymentReconciliationService $payments): int
+    public function handle(OutlookCalendarClient $outlook, OutlookSyncStatus $status): int
     {
         try {
-            $payments->syncLightweight();
-            $sync = $outlook->syncAllConsultations();
+            $sync = $status->record('scheduled', fn () => $outlook->syncAllConsultations());
         } catch (\DomainException|\RuntimeException $exception) {
             $this->error($exception->getMessage());
 

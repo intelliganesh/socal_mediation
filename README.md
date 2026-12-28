@@ -310,6 +310,11 @@ Run Laravel server, queue listener, logs, and Vite together:
 composer run dev
 ```
 
+Cancelling a booking frees its slot immediately and returns at once. Removing the
+Outlook event and sending the cancellation email are queued (`QUEUE_CONNECTION=database`)
+and processed by the scheduler every minute, so only the usual scheduler cron entry is
+needed. A separate `php artisan queue:work` process also works and is faster.
+
 ## Troubleshooting
 
 If the database connection fails, confirm MySQL is running and that `DB_PORT` matches your local MySQL port.

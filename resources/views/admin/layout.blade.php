@@ -43,9 +43,9 @@
             ['label' => 'Dashboard', 'icon' => 'layout-dashboard', 'href' => route('admin.dashboard'), 'active' => request()->routeIs('admin.dashboard')],
             ['label' => 'Consultations', 'icon' => 'calendar-days', 'href' => route('admin.consultations.index'), 'active' => request()->routeIs('admin.consultations.*')],
             ['label' => 'Calendar', 'icon' => 'calendar', 'href' => route('admin.calendar.index'), 'active' => request()->routeIs('admin.calendar.*')],
-            ['label' => 'Website Forms', 'icon' => 'inbox', 'href' => route('admin.website-forms.index'), 'active' => request()->routeIs('admin.website-forms.*')],
-            ...($currentUser?->isGlobalAdmin() ? [['label' => 'Users', 'icon' => 'users', 'href' => route('admin.users.index'), 'active' => request()->routeIs('admin.users.*')]] : []),
-            ...($currentUser?->isGlobalAdmin() ? [['label' => 'Settings', 'icon' => 'settings', 'href' => route('admin.settings.edit'), 'active' => request()->routeIs('admin.settings.*')]] : []),
+            ...($currentUser?->isAdmin() ? [['label' => 'Website Forms', 'icon' => 'inbox', 'href' => route('admin.website-forms.index'), 'active' => request()->routeIs('admin.website-forms.*')]] : []),
+            ...($currentUser?->isAdmin() ? [['label' => 'Users', 'icon' => 'users', 'href' => route('admin.users.index'), 'active' => request()->routeIs('admin.users.*')]] : []),
+            ...($currentUser?->isAdmin() ? [['label' => 'Settings', 'icon' => 'settings', 'href' => route('admin.settings.edit'), 'active' => request()->routeIs('admin.settings.*')]] : []),
             // ['label' => 'API Documentation', 'icon' => 'clipboard-list', 'href' => url('/api/documentation'), 'active' => false, 'external' => true, 'aria' => 'API Documentation'],
         ];
         $userName = $brand['profileName'] ?: ($currentUser?->name ?: 'John Davis');

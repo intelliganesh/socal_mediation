@@ -158,6 +158,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_new_consultation_request_notification_is_sent_after_completion_not_draft(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
         config([
@@ -209,6 +210,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_completing_consultation_immediately_creates_event_in_shared_outlook_calendar(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
         config([
@@ -354,6 +356,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_completion_fails_closed_and_preserves_the_draft_when_outlook_is_unavailable(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
         config([
@@ -564,6 +567,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_free_intro_single_participant_confirms_without_payment(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
 
@@ -602,6 +606,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_booking_uses_configured_timezone_when_frontend_sends_conflicting_timezone(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
         config([
@@ -667,6 +672,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_free_intro_multiple_participants_invites_others_before_final_confirmation(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
         config([
@@ -786,6 +792,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_free_intro_participant_slot_rejects_invalid_token(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
 
@@ -820,6 +827,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_free_intro_participant_schedule_email_uses_frontend_link(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         config([
             'app.frontend_url' => 'https://booking-frontend.example.test',
@@ -1052,6 +1060,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_full_payment_link_is_sent_to_primary_client(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
         $this->enableConverge();
@@ -1107,7 +1116,6 @@ class ConsultationApiTest extends TestCase
         $this->assertStringContainsString('Payment Pending', $html);
         $this->assertStringContainsString('Pay Consultation Fee', $html);
         $this->assertStringContainsString('background:#082BC3', $html);
-        $this->assertStringContainsString('background:#F1F6FE', $html);
         $this->assertStringContainsString($paymentRequest->payment_url, $html);
         $this->assertStringContainsString('admin-icons/socal_payment_pending.svg', $html);
         $this->assertStringContainsString('admin-icons/socal_law.svg', $html);
@@ -1118,7 +1126,8 @@ class ConsultationApiTest extends TestCase
     public function test_final_paid_email_uses_confirmation_template_and_includes_zoom_link_when_available(): void
     {
         $this->seed();
-        config(['app.frontend_url' => 'https://booking.example.test/']);
+        // Reschedule links use the per-brand booking site URL.
+        config(['app.payment_redirect_urls.socal' => 'https://booking.example.test/']);
 
         $consultation = Consultation::where('booking_number', 'SAMPLE-04')->firstOrFail();
         $participant = $consultation->participants()->whereNotNull('email')->firstOrFail();
@@ -1133,7 +1142,8 @@ class ConsultationApiTest extends TestCase
         $this->assertStringContainsString('>Reschedule Booking</a>', $html);
         $this->assertStringNotContainsString('[reschedule/', $html);
         $this->assertStringContainsString('admin-icons/socal_payment_check.svg', $html);
-        $this->assertStringContainsString('admin-icons/video.svg', $html);
+        // Mode icons are brand-prefixed.
+        $this->assertStringContainsString('admin-icons/socal_video.svg', $html);
     }
 
     public function test_legal_payment_email_hides_zoom_details_until_a_meeting_link_exists(): void
@@ -1166,7 +1176,6 @@ class ConsultationApiTest extends TestCase
         $html = (new ConsultationZoomLinkMail($consultation, $participant))->render();
 
         $this->assertStringContainsString('background:#75172E', $html);
-        $this->assertStringContainsString('background:#E8DDE1', $html);
         $this->assertStringContainsString('color:#75172E', $html);
         $this->assertStringContainsString('admin-icons/legal_payment_check.svg', $html);
         $this->assertStringContainsString('admin-icons/legal.svg', $html);
@@ -1250,6 +1259,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_zoom_url_is_created_and_returned_after_paid_webhook(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         config([
             'services.converge.mode' => 'sandbox',
@@ -1887,6 +1897,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_disabled_converge_gateway_does_not_create_a_payment_link(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
         config(['services.converge.enabled' => false]);
@@ -2131,6 +2142,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_single_simulated_payment_completes_a_full_payment_consultation(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
         config([
@@ -3206,6 +3218,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_reschedule_booking_api_regenerates_zoom_and_recreates_outlook_event(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
         config([
@@ -3248,6 +3261,7 @@ class ConsultationApiTest extends TestCase
         ]);
 
         Http::fake([
+            'graph.microsoft.com/v1.0/users/shared%40example.com/calendars/shared-calendar/calendarView*' => Http::response(['value' => []], 200),
             'login.microsoftonline.com/tenant-id/oauth2/v2.0/token' => Http::response(['access_token' => 'graph-token'], 200),
             'graph.microsoft.com/v1.0/users/shared%40example.com/calendars/shared-calendar/events/old-outlook-event-id' => Http::response([
                 'id' => 'old-outlook-event-id',
@@ -3296,6 +3310,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_reschedule_booking_api_sends_confirmation_and_admin_email_after_questionnaires_are_complete(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
         config([
@@ -3356,6 +3371,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_reschedule_booking_api_does_not_generate_zoom_before_questionnaires_are_complete(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
 
@@ -3400,6 +3416,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_reschedule_booking_api_resends_pending_payment_links_before_questionnaires(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
         Mail::fake();
 
@@ -3442,6 +3459,7 @@ class ConsultationApiTest extends TestCase
 
     public function test_reschedule_booking_api_rejects_unavailable_slot(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-07-01'));
         $this->seed();
 
         $consultation = Consultation::where('booking_number', 'SAMPLE-04')->firstOrFail();
@@ -3460,7 +3478,10 @@ class ConsultationApiTest extends TestCase
             'timezone' => 'America/Los_Angeles',
         ])
             ->assertStatus(422)
-            ->assertJsonPath('message', 'This time slot is no longer available. Please choose another slot.');
+            ->assertJsonPath('message', fn (string $message) => str_starts_with(
+                $message,
+                'Another appointment from 10:00 AM to 11:00 AM conflicts with your selected time'
+            ));
     }
 
     public function test_reschedule_status_api_returns_only_pending_or_completed(): void

@@ -423,6 +423,7 @@ class ConsultationController extends Controller
                 $type,
                 $startsAt,
                 $data['professional_id'] ?? null,
+                checkLiveOutlook: true,
             );
 
             return ApiResponse::error(
@@ -478,6 +479,7 @@ class ConsultationController extends Controller
             $additionalBusyIntervals,
             $ignoreConsultationId,
             $ignoreParticipantId,
+            checkLiveOutlook: true,
         );
 
         return ApiResponse::error(

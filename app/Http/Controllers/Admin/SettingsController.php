@@ -10,7 +10,7 @@ class SettingsController extends Controller
 {
     public function edit(AdminNewConsultationNotificationService $notifications)
     {
-        $this->authorizeGlobalAdmin();
+        $this->authorizeAdmin();
 
         return view('admin.settings.edit', [
             'notificationSettings' => $notifications->settings(),
@@ -19,7 +19,7 @@ class SettingsController extends Controller
 
     public function update(Request $request, AdminNewConsultationNotificationService $notifications)
     {
-        $this->authorizeGlobalAdmin();
+        $this->authorizeAdmin();
 
         $data = $request->validate([
             'new_consultation_notifications_enabled' => ['nullable', 'boolean'],
@@ -46,8 +46,8 @@ class SettingsController extends Controller
         return redirect()->route('admin.settings.edit')->with('status', 'Settings updated.');
     }
 
-    private function authorizeGlobalAdmin(): void
+    private function authorizeAdmin(): void
     {
-        abort_unless(auth()->user()?->isGlobalAdmin(), 403);
+        abort_unless(auth()->user()?->isAdmin(), 403);
     }
 }

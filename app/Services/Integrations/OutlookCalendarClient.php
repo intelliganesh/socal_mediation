@@ -10,7 +10,9 @@ use App\Models\QuestionnaireSubmission;
 use App\Services\QuestionnaireTemplateService;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 
@@ -24,7 +26,10 @@ class OutlookCalendarClient
 
     private const TRACKING_PROPERTY_ID = 'String {66f5a359-4659-4f37-9155-f5af87172f73} Name SMCTrackingId';
 
-    private const ACTIVE_CONSULTATION_STATUSES = ['scheduled'];
+    /** Only the event fields the sync uses; descriptions and attendees are not downloaded. */
+    private const CALENDAR_VIEW_FIELDS = 'id,subject,start,end,showAs,isCancelled,webLink,createdDateTime,lastModifiedDateTime,changeKey';
+
+    private const ACTIVE_CONSULTATION_STATUSES = ['scheduled', 'rescheduled', 'in_progress'];
 
     private const OUTLOOK_TIMEZONES = [
         'UTC' => 'UTC',
@@ -36,6 +41,16 @@ class OutlookCalendarClient
         'America/Phoenix' => 'US Mountain Standard Time',
     ];
 
+    /** Events read from Outlook during the current sync, by event id. */
+    private array $outlookSnapshot = [];
+
+    /** Set while the scheduled sync runs: only then are temporary Outlook errors retried. */
+    private bool $retryTransientErrors = false;
+
+    private const SYNC_ATTEMPTS = 3;
+
+    private const MAX_RETRY_WAIT_SECONDS = 30;
+
     public function __construct(
         private readonly QuestionnaireTemplateService $questionnaireTemplates,
         private readonly MicrosoftGraphTokenProvider $tokenProvider,
@@ -43,8 +58,15 @@ class OutlookCalendarClient
 
     public function syncAllConsultations(): array
     {
-        $busy = $this->syncCurrentWindow();
-        $future = $this->syncFutureConsultations();
+        $this->retryTransientErrors = true;
+
+        try {
+            $busy = $this->syncCurrentWindow();
+            $future = $this->syncFutureConsultations();
+        } finally {
+            $this->outlookSnapshot = [];
+            $this->retryTransientErrors = false;
+        }
 
         return [
             'busy' => $busy,
@@ -67,8 +89,20 @@ class OutlookCalendarClient
         CarbonImmutable $endsAt,
         ?string $ignoreConsultationId = null,
     ): ?array {
+        return $this->liveBusyIntervals($startsAt, $endsAt, $ignoreConsultationId)[0] ?? null;
+    }
+
+    /**
+     * Every busy Outlook interval overlapping the window, read live, earliest first.
+     * Returns [] when Outlook sync is disabled.
+     */
+    public function liveBusyIntervals(
+        CarbonImmutable $startsAt,
+        CarbonImmutable $endsAt,
+        ?string $ignoreConsultationId = null,
+    ): array {
         if (! config('services.outlook.enabled')) {
-            return null;
+            return [];
         }
 
         try {
@@ -94,7 +128,7 @@ class OutlookCalendarClient
                 ->sortBy(fn (array $interval) => $interval['starts_at']->timestamp)
                 ->values();
 
-            return $overlaps->first();
+            return $overlaps->all();
         } catch (OutlookAvailabilityUnavailableException $exception) {
             throw $exception;
         } catch (\Throwable $exception) {
@@ -121,7 +155,8 @@ class OutlookCalendarClient
             ->where('starts_at', '<=', $untilDatabase)
             ->orderBy('starts_at')
             ->get()
-            ->filter(fn (Consultation $consultation) => $this->isReadyForOutlook($consultation));
+            ->filter(fn (Consultation $consultation) => $this->isReadyForOutlook($consultation)
+                && ! $this->isRepresentedByParticipantEvents($consultation));
 
         $synced = 0;
         foreach ($consultations as $consultation) {
@@ -136,7 +171,7 @@ class OutlookCalendarClient
             ->where('scheduled_starts_at', '>=', $fromDatabase)
             ->where('scheduled_starts_at', '<=', $untilDatabase)
             ->whereHas('consultation', fn ($query) => $query
-                ->whereIn('status', ['paid', 'scheduled'])
+                ->whereIn('status', Consultation::BLOCKING_STATUSES)
                 ->where('payment_status', 'paid'))
             ->whereHas('consultation.type', fn ($query) => $query->where('slug', 'socal-free-intro-call'))
             ->get();
@@ -159,6 +194,8 @@ class OutlookCalendarClient
                     : $this->trackedConsultationStillExists($event);
 
                 if ($stillExists) {
+                    $this->repairMovedConsultationEvent($event);
+
                     return;
                 }
 
@@ -167,6 +204,49 @@ class OutlookCalendarClient
             });
 
         return ['synced' => $synced, 'deleted' => $deleted];
+    }
+
+    /**
+     * Brings Outlook up to date for one booking and its Free Intro guests, without reading
+     * the whole calendar. Creates, moves or removes only that booking's events.
+     *
+     * @return array{event: ?ExternalCalendarEvent, synced: int, deleted: int}
+     */
+    public function syncBooking(Consultation $consultation, string $source = 'booking_sync'): array
+    {
+        $this->assertEnabled();
+        $consultation->loadMissing(['type', 'professional', 'participants', 'questionnaireSubmissions']);
+        $event = null;
+        $deleted = 0;
+
+        if ($this->isRepresentedByParticipantEvents($consultation) && $this->consultationStillExists($consultation->id)) {
+            // Free intro calls are shown through their guests' events; only move an older booking-level event.
+            $event = $this->refreshTrackedConsultationEvent($consultation, $source);
+        } else {
+            $hadEvent = $this->trackedConsultationEvent($consultation) !== null;
+            $event = $this->syncConsultation($consultation, $source);
+            $deleted += $hadEvent && $event === null ? 1 : 0;
+        }
+
+        $participantEvents = 0;
+        foreach ($consultation->participants as $participant) {
+            $hadEvent = ExternalCalendarEvent::query()
+                ->where('provider', 'outlook')
+                ->where('external_id', $this->trackedParticipantSlotExternalId($participant))
+                ->exists();
+
+            if ($this->syncParticipantSlot($participant, $source) !== null) {
+                $participantEvents++;
+            } elseif ($hadEvent) {
+                $deleted++;
+            }
+        }
+
+        return [
+            'event' => $event,
+            'synced' => ($event !== null ? 1 : 0) + $participantEvents,
+            'deleted' => $deleted,
+        ];
     }
 
     public function syncMonth(string $month): int
@@ -193,6 +273,8 @@ class OutlookCalendarClient
             ->filter(fn (ExternalCalendarEvent $event) => filled($event->metadata['outlook_event_id'] ?? null))
             ->keyBy(fn (ExternalCalendarEvent $event) => $event->metadata['outlook_event_id']);
 
+        $this->outlookSnapshot = [];
+
         foreach ($this->calendarView($start, $end) as $event) {
             if (($event['isCancelled'] ?? false) || ! ($event['showAs'] ?? null) || ($event['showAs'] ?? 'busy') === 'free') {
                 continue;
@@ -204,10 +286,17 @@ class OutlookCalendarClient
             $participantId = $this->participantIdFromOutlookEvent($event)
                 ?? ($trackedEvent?->metadata['participant_id'] ?? null);
 
+            // Events created by another environment sharing this calendar are only busy time here.
+            if (($consultationId !== null || $participantId !== null) && ! $this->isOwnedHere($event, $trackedEvent)) {
+                $consultationId = $participantId = null;
+            }
+
+            if ($consultationId !== null || $participantId !== null) {
+                $this->outlookSnapshot[$event['id']] = $event;
+            }
+
             if ($consultationId !== null) {
-                $stillExists = ($trackedEvent?->metadata['is_hold'] ?? false)
-                    ? $this->bookingHoldStillExists($consultationId)
-                    : $this->consultationStillExists($consultationId);
+                $stillExists = $this->consultationStillExists($consultationId);
 
                 if (! $stillExists) {
                     $this->deleteEvent('shared', $event['id']);
@@ -290,10 +379,8 @@ class OutlookCalendarClient
         $consultation->loadMissing('questionnaireSubmissions');
 
         if (! $this->isReadyForOutlook($consultation)) {
-            $existing = $this->trackedConsultationEvent($consultation);
-
-            if (($existing?->metadata['is_hold'] ?? false) && $this->bookingHoldStillExists($consultation->id)) {
-                return $existing;
+            if ($this->consultationStillExists($consultation->id)) {
+                return $this->refreshTrackedConsultationEvent($consultation, $source);
             }
 
             $this->deleteConsultationEvent($consultation);
@@ -353,7 +440,71 @@ class OutlookCalendarClient
         }
     }
 
-    public function recreateConsultationEvent(Consultation $consultation, string $source = 'reschedule_sync'): ExternalCalendarEvent
+    /**
+     * Moves the event already tracked for a booking (including a [HOLD]) to the booking's current time.
+     * Never creates an event; returns null when the booking has none.
+     */
+    public function refreshTrackedConsultationEvent(Consultation $consultation, string $source): ?ExternalCalendarEvent
+    {
+        $this->assertEnabled();
+        $existing = $this->trackedConsultationEvent($consultation);
+
+        if ($existing === null
+            || $consultation->starts_at === null
+            || $consultation->ends_at === null
+            || $this->hasSameTimes($existing, $consultation)) {
+            return $existing;
+        }
+
+        $consultation->loadMissing(['type', 'professional']);
+        $isHold = (bool) ($existing->metadata['is_hold'] ?? false);
+
+        try {
+            return $this->syncConsultationToCalendar(
+                $consultation,
+                $source,
+                $isHold,
+                (bool) ($existing->metadata['hold_prefix_visible'] ?? $isHold),
+            );
+        } catch (\Throwable $exception) {
+            throw new \RuntimeException('Outlook event could not be moved: '.$exception->getMessage(), previous: $exception);
+        }
+    }
+
+    private function repairMovedConsultationEvent(ExternalCalendarEvent $event): void
+    {
+        if (str_starts_with((string) $event->external_id, 'free-intro-participant-')) {
+            return;
+        }
+
+        $consultation = Consultation::find($event->metadata['consultation_uuid']
+            ?? $this->consultationIdFromTrackedExternalId((string) $event->external_id));
+
+        if ($consultation !== null) {
+            $this->refreshTrackedConsultationEvent($consultation, 'moved_booking_repair');
+        }
+    }
+
+    private function hasSameTimes(ExternalCalendarEvent $event, Consultation $consultation): bool
+    {
+        foreach (['starts_at', 'ends_at'] as $attribute) {
+            if (! CarbonImmutable::parse($event->getRawOriginal($attribute))
+                ->equalTo(CarbonImmutable::parse($consultation->getRawOriginal($attribute)))) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** Free intro calls have one Outlook event per participant, so the booking needs no event of its own. */
+    private function isRepresentedByParticipantEvents(Consultation $consultation): bool
+    {
+        return $consultation->type?->slug === 'socal-free-intro-call'
+            && $consultation->participants()->where('scheduling_status', 'scheduled')->exists();
+    }
+
+    public function recreateConsultationEvent(Consultation $consultation, string $source = 'reschedule_sync'): ?ExternalCalendarEvent
     {
         $this->assertEnabled();
 
@@ -438,8 +589,7 @@ class OutlookCalendarClient
         $this->assertEnabled();
         $calendarUrl = $this->calendarUrl();
 
-        $response = Http::withToken($this->tokenProvider->accessToken())
-            ->acceptJson()
+        $response = $this->graphRequest(! $this->retryTransientErrors)
             ->delete($calendarUrl.'/events/'.$eventId);
 
         if ($response->failed() && $response->status() !== 404) {
@@ -493,19 +643,7 @@ class OutlookCalendarClient
             $existing->update(['external_id' => $externalId]);
         }
 
-        if ($existing?->metadata['outlook_event_id'] ?? false) {
-            try {
-                $event = $this->patchEvent($existing->metadata['outlook_event_id'], $payload);
-            } catch (\RuntimeException $exception) {
-                if (! str_contains($exception->getMessage(), '"ErrorItemNotFound"')) {
-                    throw $exception;
-                }
-
-                $event = $this->createEvent($payload);
-            }
-        } else {
-            $event = $this->createEvent($payload);
-        }
+        $event = $this->upsertEvent($existing, $payload);
 
         return ExternalCalendarEvent::updateOrCreate([
             'provider' => 'outlook',
@@ -527,6 +665,7 @@ class OutlookCalendarClient
                 'source' => $source,
                 'is_hold' => $isHold,
                 'hold_prefix_visible' => $showHoldPrefix,
+                'payload_hash' => $this->payloadHash($payload),
                 'synced_at' => now()->toIso8601String(),
             ],
         ]);
@@ -547,6 +686,7 @@ class OutlookCalendarClient
         return ExternalCalendarEvent::query()
             ->where('provider', 'outlook')
             ->where('metadata->consultation_uuid', $consultation->id)
+            ->whereNull('metadata->participant_id')
             ->whereNotNull('metadata->outlook_event_id')
             ->first();
     }
@@ -560,19 +700,7 @@ class OutlookCalendarClient
             ->where('external_id', $externalId)
             ->first();
 
-        if ($existing?->metadata['outlook_event_id'] ?? false) {
-            try {
-                $event = $this->patchEvent($existing->metadata['outlook_event_id'], $payload);
-            } catch (\RuntimeException $exception) {
-                if (! str_contains($exception->getMessage(), '"ErrorItemNotFound"')) {
-                    throw $exception;
-                }
-
-                $event = $this->createEvent($payload);
-            }
-        } else {
-            $event = $this->createEvent($payload);
-        }
+        $event = $this->upsertEvent($existing, $payload);
 
         $consultation = $participant->consultation;
 
@@ -589,6 +717,7 @@ class OutlookCalendarClient
             'metadata' => [
                 'consultation_uuid' => $consultation->id,
                 'participant_id' => $participant->id,
+                'payload_hash' => $this->payloadHash($payload),
                 'consultation_application' => $consultation->application,
                 'calendar_application' => 'shared',
                 'outlook_event_id' => $event['id'] ?? null,
@@ -627,6 +756,7 @@ class OutlookCalendarClient
         $windowQuery = [
             'startDateTime' => $start->toIso8601String(),
             'endDateTime' => $end->toIso8601String(),
+            '$select' => self::CALENDAR_VIEW_FIELDS,
             '$expand' => "singleValueExtendedProperties(\$filter=id eq '".self::TRACKING_PROPERTY_ID."')",
         ];
         $nextUrl = $this->calendarViewUrl($calendarUrl.'/calendarView', $windowQuery + ['$top' => 100]);
@@ -676,18 +806,58 @@ class OutlookCalendarClient
             ? (int) config('services.outlook.live_timeout_seconds', 5)
             : (int) config('services.outlook.sync_timeout_seconds', 120);
 
-        return Http::withToken($this->tokenProvider->accessToken())
+        $request = Http::withToken($this->tokenProvider->accessToken())
             ->acceptJson()
             ->connectTimeout($connectTimeout)
             ->timeout($timeout);
+
+        // Live booking checks never retry: clients are waiting and the booking fails closed instead.
+        if (! $liveCheck && $this->retryTransientErrors) {
+            $request = $request->retry(
+                self::SYNC_ATTEMPTS,
+                fn (int $attempt, \Throwable $exception) => $this->retryWaitMilliseconds($attempt, $exception),
+                fn (\Throwable $exception) => $this->isTransientGraphError($exception),
+                throw: false,
+            );
+        }
+
+        return $request;
+    }
+
+    private function isTransientGraphError(\Throwable $exception): bool
+    {
+        if ($exception instanceof ConnectionException) {
+            return true;
+        }
+
+        if (! $exception instanceof RequestException) {
+            return false;
+        }
+
+        $status = $exception->response->status();
+
+        return $status === 429 || in_array($status, [500, 502, 503, 504], true);
+    }
+
+    /** Honours Graph's Retry-After (capped), otherwise waits 1 then 2 seconds. */
+    private function retryWaitMilliseconds(int $attempt, \Throwable $exception): int
+    {
+        $retryAfter = $exception instanceof RequestException ? $exception->response->header('Retry-After') : '';
+
+        if (is_numeric($retryAfter)) {
+            return (int) min(self::MAX_RETRY_WAIT_SECONDS, max(0, (int) $retryAfter)) * 1000;
+        }
+
+        return 1000 * (2 ** ($attempt - 1));
     }
 
     private function createEvent(array $payload): array
     {
         $calendarUrl = $this->calendarUrl();
 
-        $response = $this->graphRequest()
-            ->post($calendarUrl.'/events', $payload);
+        // A stable id per create lets Outlook drop a duplicate if a retried request already succeeded.
+        $response = $this->graphRequest(! $this->retryTransientErrors)
+            ->post($calendarUrl.'/events', $payload + ['transactionId' => (string) Str::uuid()]);
 
         if ($response->failed()) {
             throw new \RuntimeException('Outlook event creation failed: '.$response->body());
@@ -700,7 +870,7 @@ class OutlookCalendarClient
     {
         $calendarUrl = $this->calendarUrl();
 
-        $response = $this->graphRequest()
+        $response = $this->graphRequest(! $this->retryTransientErrors)
             ->patch($calendarUrl.'/events/'.$eventId, $payload);
 
         if ($response->failed()) {
@@ -713,7 +883,15 @@ class OutlookCalendarClient
     public function consultationEventPayload(Consultation $consultation, bool $isHold = false): array
     {
         $timezone = $consultation->timezone ?: config('app.booking_timezone');
-        $body = trim(($consultation->description ?: 'Consultation booking').' '.$consultation->primary_email);
+        $isFreeIntro = $consultation->type->slug === 'socal-free-intro-call';
+        $body = $this->contactBody(
+            $consultation->description ?: 'Consultation booking',
+            $isFreeIntro ? 'Client' : 'Primary Client',
+            trim($consultation->primary_first_name.' '.$consultation->primary_last_name),
+            $consultation->primary_email,
+            $consultation->primary_phone_country,
+            $consultation->primary_phone,
+        );
         $outlookTimezone = $this->outlookTimezone($timezone);
 
         return [
@@ -733,7 +911,7 @@ class OutlookCalendarClient
             'showAs' => 'busy',
             'singleValueExtendedProperties' => [[
                 'id' => self::TRACKING_PROPERTY_ID,
-                'value' => self::CONSULTATION_MARKER.$consultation->id,
+                'value' => $this->trackingValue(self::CONSULTATION_MARKER.$consultation->id),
             ]],
         ];
     }
@@ -744,7 +922,14 @@ class OutlookCalendarClient
         $consultation = $participant->consultation;
         $timezone = $participant->scheduled_timezone ?: $consultation->timezone ?: config('app.booking_timezone');
         $participantName = trim($participant->first_name.' '.$participant->last_name) ?: 'Participant';
-        $body = trim(($consultation->description ?: 'Free intro call').' '.$participant->email);
+        $body = $this->contactBody(
+            $consultation->description ?: 'Free intro call',
+            'Client',
+            $participantName,
+            $participant->email,
+            $participant->phone_country,
+            $participant->phone,
+        );
         $outlookTimezone = $this->outlookTimezone($timezone);
 
         return [
@@ -764,9 +949,39 @@ class OutlookCalendarClient
             'showAs' => 'busy',
             'singleValueExtendedProperties' => [[
                 'id' => self::TRACKING_PROPERTY_ID,
-                'value' => self::PARTICIPANT_MARKER.$participant->id,
+                'value' => $this->trackingValue(self::PARTICIPANT_MARKER.$participant->id),
             ]],
         ];
+    }
+
+    private function contactBody(
+        string $description,
+        string $clientLabel,
+        ?string $clientName,
+        ?string $email,
+        ?string $phoneCountry,
+        ?string $phone,
+    ): string {
+        $lines = [trim($description)];
+        $clientName = trim((string) $clientName);
+        $phoneNumber = trim(implode(' ', array_filter([
+            trim((string) $phoneCountry),
+            trim((string) $phone),
+        ])));
+
+        if ($clientName !== '') {
+            $lines[] = $clientLabel.': '.$clientName;
+        }
+
+        if (filled($email)) {
+            $lines[] = 'Email: '.trim((string) $email);
+        }
+
+        if ($phoneNumber !== '') {
+            $lines[] = 'Phone: '.$phoneNumber;
+        }
+
+        return implode(PHP_EOL, $lines);
     }
 
     private function storedLocalDateTime(Model $model, string $attribute, string $timezone): string
@@ -803,25 +1018,10 @@ class OutlookCalendarClient
         $consultationId = $event->metadata['consultation_uuid']
             ?? $this->consultationIdFromTrackedExternalId((string) $event->external_id);
 
-        return ($event->metadata['is_hold'] ?? false)
-            ? $this->bookingHoldStillExists($consultationId)
-            : $this->consultationStillExists($consultationId);
+        return $this->consultationStillExists($consultationId);
     }
 
-    private function bookingHoldStillExists(?string $consultationId): bool
-    {
-        if (blank($consultationId)) {
-            return false;
-        }
-
-        return Consultation::query()
-            ->whereKey($consultationId)
-            ->whereNotNull('starts_at')
-            ->whereNotNull('ends_at')
-            ->whereIn('status', ['payment_pending', 'paid', 'scheduled', 'rescheduled'])
-            ->exists();
-    }
-
+    /** An event stays in Outlook for as long as its booking blocks the calendar. */
     private function consultationStillExists(?string $consultationId): bool
     {
         if (blank($consultationId)) {
@@ -829,14 +1029,11 @@ class OutlookCalendarClient
         }
 
         return Consultation::query()
-            ->with('questionnaireSubmissions')
             ->whereKey($consultationId)
             ->whereNotNull('starts_at')
             ->whereNotNull('ends_at')
-            ->whereIn('status', self::ACTIVE_CONSULTATION_STATUSES)
-            ->where('payment_status', 'paid')
-            ->get()
-            ->contains(fn (Consultation $consultation) => $this->isReadyForOutlook($consultation));
+            ->whereIn('status', Consultation::BLOCKING_STATUSES)
+            ->exists();
     }
 
     private function trackedParticipantSlotStillExists(ExternalCalendarEvent $event): bool
@@ -886,7 +1083,7 @@ class OutlookCalendarClient
         $consultation = $participant->consultation;
 
         return $consultation?->type?->slug === 'socal-free-intro-call'
-            && in_array($consultation->status, ['paid', 'scheduled'], true)
+            && in_array($consultation->status, Consultation::BLOCKING_STATUSES, true)
             && $consultation->payment_status === 'paid'
             && $participant->scheduling_status === 'scheduled'
             && $participant->scheduled_starts_at !== null
@@ -895,10 +1092,9 @@ class OutlookCalendarClient
 
     private function consultationIdFromOutlookEvent(array $event): ?string
     {
-        $trackingValue = $this->trackingValueFromOutlookEvent($event);
-        $body = $trackingValue ?: (string) data_get($event, 'body.content', '');
+        $trackingValue = (string) $this->trackingValueFromOutlookEvent($event);
 
-        if (! preg_match('/'.preg_quote(self::CONSULTATION_MARKER, '/').'([0-9a-f-]{36})/i', $body, $matches)) {
+        if (! preg_match('/'.preg_quote(self::CONSULTATION_MARKER, '/').'([0-9a-f-]{36})/i', $trackingValue, $matches)) {
             return null;
         }
 
@@ -907,14 +1103,89 @@ class OutlookCalendarClient
 
     private function participantIdFromOutlookEvent(array $event): ?int
     {
-        $trackingValue = $this->trackingValueFromOutlookEvent($event);
-        $body = $trackingValue ?: (string) data_get($event, 'body.content', '');
+        $trackingValue = (string) $this->trackingValueFromOutlookEvent($event);
 
-        if (! preg_match('/'.preg_quote(self::PARTICIPANT_MARKER, '/').'([0-9]+)/', $body, $matches)) {
+        if (! preg_match('/'.preg_quote(self::PARTICIPANT_MARKER, '/').'([0-9]+)/', $trackingValue, $matches)) {
             return null;
         }
 
         return (int) $matches[1];
+    }
+
+    private function syncOwner(): string
+    {
+        return (string) (config('services.outlook.sync_owner')
+            ?: parse_url((string) config('app.url'), PHP_URL_HOST)
+            ?: 'default');
+    }
+
+    private function trackingValue(string $marker): string
+    {
+        return $marker.'|owner='.$this->syncOwner();
+    }
+
+    /** Older events carry no owner: treat them as ours only if this database tracks them. */
+    private function isOwnedHere(array $event, ?ExternalCalendarEvent $trackedEvent): bool
+    {
+        if (preg_match('/\|owner=(.+)$/', (string) $this->trackingValueFromOutlookEvent($event), $matches) === 1) {
+            return $matches[1] === $this->syncOwner();
+        }
+
+        return $trackedEvent !== null;
+    }
+
+    /** Creates or updates an event, skipping the update when Outlook already matches. */
+    private function upsertEvent(?ExternalCalendarEvent $existing, array $payload): array
+    {
+        $eventId = $existing?->metadata['outlook_event_id'] ?? null;
+
+        if (! $eventId) {
+            return $this->createEvent($payload);
+        }
+
+        if ($this->isUnchanged($eventId, $existing, $payload)) {
+            return $this->outlookSnapshot[$eventId];
+        }
+
+        try {
+            return $this->patchEvent($eventId, $payload);
+        } catch (\RuntimeException $exception) {
+            if (! str_contains($exception->getMessage(), '"ErrorItemNotFound"')) {
+                throw $exception;
+            }
+
+            return $this->createEvent($payload);
+        }
+    }
+
+    private function isUnchanged(string $eventId, ExternalCalendarEvent $existing, array $payload): bool
+    {
+        $current = $this->outlookSnapshot[$eventId] ?? null;
+
+        if ($current === null || ($existing->metadata['payload_hash'] ?? null) !== $this->payloadHash($payload)) {
+            return false;
+        }
+
+        foreach (['start', 'end'] as $edge) {
+            $inOutlook = $this->graphDateTime(data_get($current, $edge.'.dateTime'), data_get($current, $edge.'.timeZone'));
+            $wanted = CarbonImmutable::parse(
+                $payload[$edge]['dateTime'],
+                array_search($payload[$edge]['timeZone'], self::OUTLOOK_TIMEZONES, true) ?: $payload[$edge]['timeZone']
+            );
+
+            if (! $inOutlook->equalTo($wanted)) {
+                return false;
+            }
+        }
+
+        return ($current['subject'] ?? null) === $payload['subject']
+            && ($current['showAs'] ?? null) === $payload['showAs']
+            && $this->trackingValueFromOutlookEvent($current) === $payload['singleValueExtendedProperties'][0]['value'];
+    }
+
+    private function payloadHash(array $payload): string
+    {
+        return hash('sha256', json_encode($payload));
     }
 
     private function trackingValueFromOutlookEvent(array $event): ?string

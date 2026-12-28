@@ -40,6 +40,7 @@ return [
         'payment_sync_enabled' => env('CONVERGE_PAYMENT_SYNC_ENABLED', false),
         'payment_sync_lookback_days' => env('CONVERGE_PAYMENT_SYNC_LOOKBACK_DAYS', 30),
         'payment_sync_batch_size' => env('CONVERGE_PAYMENT_SYNC_BATCH_SIZE', 50),
+        'payment_sync_interval_minutes' => env('CONVERGE_PAYMENT_SYNC_INTERVAL_MINUTES', 15),
         'http_timeout_seconds' => env('CONVERGE_HTTP_TIMEOUT_SECONDS', 90),
         'mode' => env('CONVERGE_MODE', 'sandbox'),
         'sandbox_base_url' => env('CONVERGE_SANDBOX_BASE_URL', 'https://api.demo.convergepay.com'),
@@ -71,6 +72,8 @@ return [
     'outlook' => [
         'enabled' => env('OUTLOOK_SYNC_ENABLED', false),
         'sync_interval_minutes' => env('OUTLOOK_SYNC_INTERVAL_MINUTES', 15),
+        // Unique name for this environment, so a sync never deletes events another environment created.
+        'sync_owner' => env('OUTLOOK_SYNC_OWNER'),
         'live_connect_timeout_seconds' => env('OUTLOOK_LIVE_CONNECT_TIMEOUT_SECONDS', 2),
         'live_timeout_seconds' => env('OUTLOOK_LIVE_TIMEOUT_SECONDS', 5),
         'sync_connect_timeout_seconds' => env('OUTLOOK_SYNC_CONNECT_TIMEOUT_SECONDS', 10),

@@ -11,7 +11,7 @@ class WebsiteFormAdminController extends Controller
     public function index(Request $request)
     {
         $user = $request->user();
-        $selectedApplication = $user->isGlobalAdmin()
+        $selectedApplication = $user->hasAllApplicationAccess()
             ? $request->query('application')
             : $user->application;
 

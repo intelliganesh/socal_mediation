@@ -1,4 +1,9 @@
-<x-admin.layout :heading="$mode === 'create' ? 'Add User' : 'Edit User'" subheading="Assign admin access to all applications or one application.">
+<x-admin.layout :heading="$mode === 'create' ? 'Add User' : 'Edit User'" subheading="Assign a role and application access.">
+    @php
+        $currentAdmin = auth()->user();
+        $protectedUser = $user->email === 'admin@socal.test';
+        $canAssignApplications = $currentAdmin?->hasAllApplicationAccess();
+    @endphp
     <form class="max-w-3xl rounded-2xl border border-[#E5E7EB] bg-white p-6 shadow-[0_10px_30px_rgba(17,24,39,0.04)]" method="post" action="{{ $mode === 'create' ? route('admin.users.store') : route('admin.users.update', $user) }}">
         @csrf
         @if($mode === 'edit')
@@ -34,14 +39,29 @@
             </label>
 
             <label class="grid gap-2">
+                <span class="text-sm font-bold text-[#111827]">Role</span>
+                <select class="h-11 rounded-lg border border-[#E5E7EB] px-3 text-sm font-semibold text-[#111827]" name="role" @disabled($protectedUser)>
+                    <option value="admin" @selected(old('role', $user->role ?: 'user') === 'admin')>Admin</option>
+                    <option value="user" @selected(old('role', $user->role ?: 'user') === 'user')>User</option>
+                </select>
+                @if($protectedUser)
+                    <input type="hidden" name="role" value="admin">
+                @endif
+                <span class="text-xs font-semibold text-gray-500">Admins see all sections. Users see Dashboard, Consultations, and Calendar.</span>
+                @error('role')<span class="text-sm font-bold text-[#B91C1C]">{{ $message }}</span>@enderror
+            </label>
+
+            <label class="grid gap-2">
                 <span class="text-sm font-bold text-[#111827]">Application Access</span>
-                <select class="h-11 rounded-lg border border-[#E5E7EB] px-3 text-sm font-semibold text-[#111827]" name="application" @disabled($user->email === 'admin@socal.test')>
+                <select class="h-11 rounded-lg border border-[#E5E7EB] px-3 text-sm font-semibold text-[#111827]" name="application" @disabled($protectedUser || ! $canAssignApplications)>
                     <option value="" @selected(old('application', $user->application) === null)>All Applications</option>
                     <option value="socal" @selected(old('application', $user->application) === 'socal')>SoCal Mediation Center</option>
                     <option value="legal" @selected(old('application', $user->application) === 'legal')>Law Office</option>
                 </select>
-                @if($user->email === 'admin@socal.test')
+                @if($protectedUser)
                     <input type="hidden" name="application" value="">
+                @elseif(! $canAssignApplications)
+                    <input type="hidden" name="application" value="{{ $currentAdmin->application }}">
                 @endif
                 @error('application')<span class="text-sm font-bold text-[#B91C1C]">{{ $message }}</span>@enderror
             </label>

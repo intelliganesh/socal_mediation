@@ -52,22 +52,32 @@ class User extends Authenticatable
 
     public function isGlobalAdmin(): bool
     {
-        return $this->role === 'admin' && $this->application === null;
+        return $this->isAdmin() && $this->hasAllApplicationAccess();
+    }
+
+    public function isAdmin(): bool
+    {
+        return $this->role === 'admin';
+    }
+
+    public function hasAllApplicationAccess(): bool
+    {
+        return $this->application === null;
     }
 
     public function canAccessApplication(?string $application): bool
     {
-        return $this->isGlobalAdmin() || ($application !== null && $this->application === $application);
+        return $this->hasAllApplicationAccess() || ($application !== null && $this->application === $application);
     }
 
     public function allowedApplications(): array
     {
-        return $this->isGlobalAdmin() ? ['socal', 'legal'] : array_values(array_filter([$this->application]));
+        return $this->hasAllApplicationAccess() ? ['socal', 'legal'] : array_values(array_filter([$this->application]));
     }
 
     public function applyApplicationScope($query, string $column = 'application')
     {
-        if (! $this->isGlobalAdmin()) {
+        if (! $this->hasAllApplicationAccess()) {
             $query->where($column, $this->application);
         }
 

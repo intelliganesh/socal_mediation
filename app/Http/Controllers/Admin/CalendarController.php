@@ -6,19 +6,19 @@ use App\Http\Controllers\Controller;
 use App\Models\Consultation;
 use App\Models\ConsultationType;
 use App\Services\Integrations\OutlookCalendarClient;
-use App\Services\PaymentReconciliationService;
+use App\Services\OutlookSyncStatus;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 
 class CalendarController extends Controller
 {
-    public function index(Request $request)
+    public function index(Request $request, OutlookSyncStatus $syncStatus)
     {
         $user = $request->user();
         $month = $request->query('month', now()->format('Y-m'));
         $start = CarbonImmutable::parse($month.'-01')->startOfMonth();
         $allowedUntil = CarbonImmutable::now()->startOfMonth()->addMonths(3);
-        $selectedApplication = $user->isGlobalAdmin()
+        $selectedApplication = $user->hasAllApplicationAccess()
             ? $request->query('application')
             : $user->application;
 
@@ -33,6 +33,7 @@ class CalendarController extends Controller
             ->get();
 
         return view('admin.calendar.index', [
+            'outlookSync' => $syncStatus->summary(),
             'consultations' => $consultations,
             'selectedMonth' => $start,
             'selectedApplication' => $selectedApplication,
@@ -47,11 +48,10 @@ class CalendarController extends Controller
         ]);
     }
 
-    public function sync(OutlookCalendarClient $outlook, PaymentReconciliationService $payments)
+    public function sync(OutlookCalendarClient $outlook, OutlookSyncStatus $status)
     {
         try {
-            $payments->syncLightweight();
-            $sync = $outlook->syncAllConsultations();
+            $sync = $status->record('manual', fn () => $outlook->syncAllConsultations());
         } catch (\DomainException|\RuntimeException $exception) {
             return back()->with('error', $exception->getMessage());
         }

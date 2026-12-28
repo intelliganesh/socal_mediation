@@ -12,7 +12,7 @@
 
     <div class="mb-5 grid gap-3 rounded-xl border border-[#E5E7EB] bg-white p-4 sm:flex sm:flex-wrap sm:items-center sm:justify-between">
         <form class="grid gap-3 sm:flex sm:flex-wrap" method="get">
-            @if($currentUser?->isGlobalAdmin())
+            @if($currentUser?->hasAllApplicationAccess())
                 <select class="w-full rounded-lg border border-[#E5E7EB] bg-white px-4 py-2 text-sm font-semibold sm:w-auto" name="application">
                     <option value="">All Applications</option>
                     <option value="socal" @selected($selectedApplication === 'socal')>SoCal Mediation Center</option>
@@ -41,10 +41,15 @@
             <a class="flex h-10 items-center justify-center rounded-lg border border-[#E5E7EB] bg-white px-4 text-sm font-semibold text-[#111827] hover:bg-[#F7F8FC]" href="{{ route('admin.calendar.index') }}">Reset</a>
             <button class="admin-brand-button h-10 rounded-lg px-5 text-sm font-bold" type="submit">Apply</button>
         </form>
-        <form method="post" action="{{ route('admin.calendar.sync') }}">
-            @csrf
-            <button class="w-full rounded-lg bg-[#111827] px-4 py-2 text-sm font-bold text-white sm:w-auto">Sync Outlook</button>
-        </form>
+        <div class="grid gap-1 sm:justify-items-end">
+            <form method="post" action="{{ route('admin.calendar.sync') }}">
+                @csrf
+                <button class="w-full rounded-lg bg-[#111827] px-4 py-2 text-sm font-bold text-white sm:w-auto">Sync Outlook</button>
+            </form>
+            @if($outlookSync)
+                <p class="text-xs font-semibold {{ $outlookSync['healthy'] ? 'text-gray-500' : 'text-[#B91C1C]' }}">{{ $outlookSync['message'] }}</p>
+            @endif
+        </div>
     </div>
 
     <div class="grid gap-3 md:hidden">

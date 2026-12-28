@@ -121,6 +121,48 @@
         </section>
     </div>
 
+    @if($outlookSync && ! $outlookSync['healthy'])
+        <div class="mt-5 flex items-start gap-3 rounded-lg border border-red-200 bg-red-50 px-5 py-4 text-sm font-semibold text-[#991B1B]" role="alert">
+            <i data-lucide="calendar-x" class="mt-0.5 h-5 w-5 shrink-0"></i>
+            <div>{{ $outlookSync['message'] }} <a class="underline" href="{{ route('admin.calendar.index') }}">Open calendar</a></div>
+        </div>
+    @endif
+
+    @if($unpaidBookings->isNotEmpty())
+        <section class="mt-5 overflow-hidden rounded-lg border border-amber-200 bg-white shadow-[0_10px_30px_rgba(17,24,39,0.04)]">
+            <div class="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-5 py-4">
+                <div class="flex items-center gap-2 font-bold text-amber-900"><i data-lucide="clock-alert" class="h-5 w-5"></i>Unpaid for more than {{ $unpaidHours }} hours ({{ $unpaidBookings->count() }})</div>
+                <div class="text-xs font-semibold text-amber-800">These bookings still hold their slot. Follow up or cancel them.</div>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full min-w-[760px] text-left text-sm">
+                    <thead class="bg-[#F7F8FC] text-xs font-bold text-gray-500">
+                        <tr>
+                            <th class="px-5 py-3">Booking</th>
+                            <th class="px-5 py-3">Client</th>
+                            <th class="px-5 py-3">Date & Time</th>
+                            <th class="px-5 py-3">Amount</th>
+                            <th class="px-5 py-3">Booked</th>
+                            <th class="px-5 py-3">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-[#E5E7EB]">
+                        @foreach($unpaidBookings as $consultation)
+                            <tr class="hover:bg-[#FAFAFB]">
+                                <td class="px-5 py-4 font-bold text-[#111827]">{{ $consultation->booking_number }}<div class="text-xs font-semibold text-gray-500">{{ $consultation->type?->name }}</div></td>
+                                <td class="px-5 py-4">{{ trim($consultation->primary_first_name.' '.$consultation->primary_last_name) ?: 'No name yet' }}<div class="text-xs text-gray-500">{{ $consultation->primary_email }}</div></td>
+                                <td class="px-5 py-4">{{ $consultation->starts_at?->format('M d, Y') }}<div class="text-xs text-gray-500">{{ $consultation->starts_at?->format('g:i A') }}</div></td>
+                                <td class="px-5 py-4 font-bold">${{ number_format($consultation->total_amount_cents / 100, 2) }}</td>
+                                <td class="px-5 py-4">{{ $consultation->created_at?->diffForHumans() }}</td>
+                                <td class="px-5 py-4"><a class="grid h-9 w-9 place-items-center rounded-lg hover:bg-[#F7F8FC]" href="{{ route('admin.consultations.show', $consultation) }}" aria-label="Open {{ $consultation->booking_number }}"><i data-lucide="eye" class="h-5 w-5">View</i></a></td>
+                            </tr>
+                        @endforeach
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    @endif
+
     <section class="mt-5 overflow-hidden rounded-lg border border-[#E5E7EB] bg-white shadow-[0_10px_30px_rgba(17,24,39,0.04)]">
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E7EB] px-5 py-4">
             <div class="flex items-center gap-2 font-bold text-[#111827]"><i data-lucide="clipboard-list" class="h-5 w-5 text-gray-500"></i>Recent Consultations</div>

@@ -28,7 +28,7 @@
                 <i data-lucide="search" class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-500"></i>
                 <input class="h-11 w-full rounded-lg border border-[#E5E7EB] bg-white pl-10 pr-3 text-sm font-semibold text-[#111827] placeholder:text-gray-500" type="search" name="q" value="{{ request('q') }}" placeholder="Search consultation...">
             </label>
-            @if($currentUser?->isGlobalAdmin())
+            @if($currentUser?->hasAllApplicationAccess())
                 <select class="h-11 w-full rounded-lg border border-[#E5E7EB] bg-white px-3 text-sm font-semibold text-[#111827]" name="application">
                     <option value="">All Applications</option>
                     <option value="socal" @selected($selectedApplication === 'socal')>SoCal Mediation Center</option>

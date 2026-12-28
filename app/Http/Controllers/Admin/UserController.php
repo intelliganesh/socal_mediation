@@ -12,16 +12,19 @@ class UserController extends Controller
 {
     public function index()
     {
-        $this->authorizeGlobalAdmin();
+        $admin = $this->authorizeAdmin();
 
         return view('admin.users.index', [
-            'users' => User::query()->orderBy('name')->paginate(12),
+            'users' => User::query()
+                ->when(! $admin->hasAllApplicationAccess(), fn ($query) => $query->where('application', $admin->application))
+                ->orderBy('name')
+                ->paginate(12),
         ]);
     }
 
     public function create()
     {
-        $this->authorizeGlobalAdmin();
+        $this->authorizeAdmin();
 
         return view('admin.users.form', [
             'user' => new User,
@@ -31,24 +34,25 @@ class UserController extends Controller
 
     public function store(Request $request)
     {
-        $this->authorizeGlobalAdmin();
+        $admin = $this->authorizeAdmin();
 
         $data = $this->validatedData($request);
+        $application = $admin->hasAllApplicationAccess() ? ($data['application'] ?: null) : $admin->application;
 
         User::create([
             'name' => $data['name'],
             'email' => $data['email'],
             'password' => Hash::make($data['password']),
-            'role' => 'admin',
-            'application' => $data['application'] ?: null,
+            'role' => $data['role'] ?? 'admin',
+            'application' => $application,
         ]);
 
-        return redirect()->route('admin.users.index')->with('status', 'Admin user created.');
+        return redirect()->route('admin.users.index')->with('status', 'User created.');
     }
 
     public function edit(User $user)
     {
-        $this->authorizeGlobalAdmin();
+        $this->authorizeUserManagement($user);
 
         return view('admin.users.form', [
             'user' => $user,
@@ -58,18 +62,19 @@ class UserController extends Controller
 
     public function update(Request $request, User $user)
     {
-        $this->authorizeGlobalAdmin();
+        $admin = $this->authorizeUserManagement($user);
 
         $data = $this->validatedData($request, $user);
         $updates = [
             'name' => $data['name'],
             'email' => $data['email'],
-            'role' => 'admin',
-            'application' => $data['application'] ?: null,
+            'role' => $data['role'] ?? $user->role,
+            'application' => $admin->hasAllApplicationAccess() ? ($data['application'] ?: null) : $admin->application,
         ];
 
         if ($user->email === 'admin@socal.test') {
             $updates['email'] = 'admin@socal.test';
+            $updates['role'] = 'admin';
             $updates['application'] = null;
         }
 
@@ -79,7 +84,7 @@ class UserController extends Controller
 
         $user->update($updates);
 
-        return redirect()->route('admin.users.index')->with('status', 'Admin user updated.');
+        return redirect()->route('admin.users.index')->with('status', 'User updated.');
     }
 
     private function validatedData(Request $request, ?User $user = null): array
@@ -93,12 +98,24 @@ class UserController extends Controller
                 Rule::unique('users', 'email')->ignore($user),
             ],
             'password' => [$user ? 'nullable' : 'required', 'string', 'min:8', 'confirmed'],
+            'role' => ['sometimes', 'required', 'string', Rule::in(['admin', 'user'])],
             'application' => ['nullable', 'string', Rule::in(['socal', 'legal'])],
         ]);
     }
 
-    private function authorizeGlobalAdmin(): void
+    private function authorizeAdmin(): User
     {
-        abort_unless(auth()->user()?->isGlobalAdmin(), 403);
+        $admin = auth()->user();
+        abort_unless($admin?->isAdmin(), 403);
+
+        return $admin;
+    }
+
+    private function authorizeUserManagement(User $user): User
+    {
+        $admin = $this->authorizeAdmin();
+        abort_unless($admin->hasAllApplicationAccess() || $user->application === $admin->application, 403);
+
+        return $admin;
     }
 }

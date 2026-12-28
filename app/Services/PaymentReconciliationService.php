@@ -185,11 +185,6 @@ class PaymentReconciliationService
         return $this->syncPendingPayments($consultation, null, null, false);
     }
 
-    public function syncLightweight(int $limit = 5): array
-    {
-        return $this->syncPendingPayments(null, null, $limit, false);
-    }
-
     private function applyStatus(PaymentRequest $payment, array $result, string $source): Consultation
     {
         if ($payment->status === 'paid') {

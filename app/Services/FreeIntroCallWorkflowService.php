@@ -17,6 +17,7 @@ class FreeIntroCallWorkflowService
         private readonly AvailabilityService $availability,
         private readonly OutlookCalendarClient $outlook,
         private readonly BookingDateTimeService $bookingDateTimes,
+        private readonly BookingLockService $bookingLocks,
     ) {}
 
     public function handles(Consultation $consultation): bool
@@ -89,9 +90,7 @@ class FreeIntroCallWorkflowService
             throw new \DomainException('The primary participant slot is already reserved by the consultation booking.');
         }
 
-        if (in_array($consultation->status, ['draft', 'cancelled'], true)) {
-            throw new \DomainException('This consultation is not available for participant scheduling.');
-        }
+        $this->assertOpenForScheduling($consultation);
 
         if (! hash_equals((string) $participant->scheduling_token, (string) ($data['scheduling_token'] ?? ''))) {
             throw new \DomainException('The participant scheduling token is invalid.');
@@ -99,21 +98,33 @@ class FreeIntroCallWorkflowService
 
         [$startsAt, $timezone] = $this->bookingDateTimes->startsAtFromRequest($data['starts_at']);
 
-        $this->availability->assertAvailable(
-            $consultation->type,
-            $startsAt,
-            $data['professional_id'] ?? $consultation->professional_id,
-            ignoreParticipantId: $participant->id,
-            checkLiveOutlook: true,
-        );
+        $this->bookingLocks->forDay($startsAt, function () use ($participant, $consultation, $data, $startsAt, $timezone) {
+            $this->availability->assertAvailable(
+                $consultation->type,
+                $startsAt,
+                $data['professional_id'] ?? $consultation->professional_id,
+                ignoreParticipantId: $participant->id,
+                checkLiveOutlook: true,
+            );
 
-        $participant->update([
-            'scheduling_status' => 'scheduled',
-            'scheduled_starts_at' => $startsAt,
-            'scheduled_ends_at' => $startsAt->addMinutes($consultation->type->duration_minutes),
-            'scheduled_timezone' => $timezone,
-            'confirmed_at' => now(),
-        ]);
+            // The booking may have been cancelled, or this link used elsewhere, while Outlook was being checked.
+            DB::transaction(function () use ($participant, $consultation, $startsAt, $timezone) {
+                $this->assertOpenForScheduling(Consultation::query()->lockForUpdate()->findOrFail($consultation->id));
+                $current = ConsultationParticipant::query()->lockForUpdate()->findOrFail($participant->id);
+
+                if ($current->getRawOriginal('scheduled_starts_at') !== $participant->getRawOriginal('scheduled_starts_at')) {
+                    throw new \DomainException('This booking was changed by another request. Please refresh and try again.');
+                }
+
+                $current->update([
+                    'scheduling_status' => 'scheduled',
+                    'scheduled_starts_at' => $startsAt,
+                    'scheduled_ends_at' => $startsAt->addMinutes($consultation->type->duration_minutes),
+                    'scheduled_timezone' => $timezone,
+                    'confirmed_at' => now(),
+                ]);
+            });
+        });
 
         $consultation->integrationLogs()->create([
             'provider' => 'api',
@@ -135,6 +146,13 @@ class FreeIntroCallWorkflowService
         $this->sendConfirmationsIfComplete($consultation->refresh()->load(['type', 'professional', 'participants']));
 
         return $consultation->refresh()->load(['type', 'professional', 'participants', 'paymentRequests']);
+    }
+
+    private function assertOpenForScheduling(Consultation $consultation): void
+    {
+        if (! in_array($consultation->status, Consultation::BLOCKING_STATUSES, true)) {
+            throw new \DomainException('This consultation is not available for participant scheduling.');
+        }
     }
 
     public function scheduleParticipantByToken(string $schedulingToken, array $data): Consultation
@@ -190,7 +208,7 @@ class FreeIntroCallWorkflowService
     {
         $consultation = $consultation->refresh()->load(['type', 'professional', 'participants']);
 
-        if (! $this->handles($consultation)) {
+        if (! $this->handles($consultation) || ! in_array($consultation->status, Consultation::BLOCKING_STATUSES, true)) {
             return;
         }
 
@@ -201,11 +219,15 @@ class FreeIntroCallWorkflowService
         }
 
         if ($consultation->status !== 'scheduled' || $consultation->confirmed_at === null) {
-            $consultation->update([
-                'status' => 'scheduled',
-                'payment_status' => 'paid',
-                'confirmed_at' => now(),
-            ]);
+            // Never bring back a booking that was cancelled in the meantime.
+            $updated = Consultation::query()
+                ->whereKey($consultation->id)
+                ->whereIn('status', Consultation::BLOCKING_STATUSES)
+                ->update(['status' => 'scheduled', 'payment_status' => 'paid', 'confirmed_at' => now()]);
+
+            if ($updated === 0) {
+                return;
+            }
         }
 
         $this->sendConfirmations($consultation->refresh()->load(['type', 'professional', 'participants']));
