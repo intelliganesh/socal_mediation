@@ -26,17 +26,16 @@
                 @error('email')<span class="text-sm font-bold text-[#B91C1C]">{{ $message }}</span>@enderror
             </label>
 
-            <label class="grid gap-2">
-                <span class="text-sm font-bold text-[#111827]">{{ $mode === 'create' ? 'Password' : 'Reset Password' }}</span>
-                <input class="h-11 rounded-lg border border-[#E5E7EB] px-3 text-sm font-semibold text-[#111827]" type="password" name="password" autocomplete="new-password" @required($mode === 'create')>
-                <span class="text-xs font-semibold text-gray-500">{{ $mode === 'create' ? 'Minimum 8 characters.' : 'Enter a new password only when resetting this user’s password.' }}</span>
-                @error('password')<span class="text-sm font-bold text-[#B91C1C]">{{ $message }}</span>@enderror
-            </label>
-
-            <label class="grid gap-2">
-                <span class="text-sm font-bold text-[#111827]">Confirm Password</span>
-                <input class="h-11 rounded-lg border border-[#E5E7EB] px-3 text-sm font-semibold text-[#111827]" type="password" name="password_confirmation" autocomplete="new-password" @required($mode === 'create')>
-            </label>
+            @foreach(['password' => $mode === 'create' ? 'Password' : 'Reset Password', 'password_confirmation' => 'Confirm Password'] as $field => $label)
+                <div class="grid gap-2">
+                    <label class="text-sm font-bold text-[#111827]" for="{{ $field }}">{{ $label }}</label>
+                    @include('admin.auth.password-input', ['required' => $mode === 'create'])
+                    @if($field === 'password')
+                        <span class="text-xs font-semibold text-gray-500">{{ $mode === 'create' ? 'Minimum 8 characters.' : 'Enter a new password only when resetting this user’s password.' }}</span>
+                    @endif
+                    @error($field)<span class="text-sm font-bold text-[#B91C1C]">{{ $message }}</span>@enderror
+                </div>
+            @endforeach
 
             <label class="grid gap-2">
                 <span class="text-sm font-bold text-[#111827]">Role</span>

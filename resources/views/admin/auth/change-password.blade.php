@@ -4,19 +4,15 @@
         @method('put')
 
         <div class="grid gap-5">
-            <label class="grid gap-2">
-                <span class="text-sm font-bold text-[#111827]">Current Password</span>
-                <input class="h-11 rounded-lg border border-[#E5E7EB] px-3 text-sm font-semibold" type="password" name="current_password" autocomplete="current-password" required>
-            </label>
-            <label class="grid gap-2">
-                <span class="text-sm font-bold text-[#111827]">New Password</span>
-                <input class="h-11 rounded-lg border border-[#E5E7EB] px-3 text-sm font-semibold" type="password" name="password" autocomplete="new-password" required>
-                <span class="text-xs font-semibold text-gray-500">Minimum 8 characters.</span>
-            </label>
-            <label class="grid gap-2">
-                <span class="text-sm font-bold text-[#111827]">Confirm New Password</span>
-                <input class="h-11 rounded-lg border border-[#E5E7EB] px-3 text-sm font-semibold" type="password" name="password_confirmation" autocomplete="new-password" required>
-            </label>
+            @foreach(['current_password' => 'Current Password', 'password' => 'New Password', 'password_confirmation' => 'Confirm New Password'] as $field => $label)
+                <div class="grid gap-2">
+                    <label class="text-sm font-bold text-[#111827]" for="{{ $field }}">{{ $label }}</label>
+                    @include('admin.auth.password-input', ['required' => true])
+                    @if($field === 'password')
+                        <span class="text-xs font-semibold text-gray-500">Minimum 8 characters.</span>
+                    @endif
+                </div>
+            @endforeach
         </div>
 
         <button class="admin-brand-button mt-6 inline-flex h-11 items-center justify-center rounded-lg px-5 text-sm font-bold" type="submit">Update Password</button>
