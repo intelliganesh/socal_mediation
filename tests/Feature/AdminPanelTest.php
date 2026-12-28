@@ -1539,6 +1539,30 @@ class AdminPanelTest extends TestCase
         ]);
     }
 
+    public function test_cancelling_drafts_does_not_email_participants(): void
+    {
+        $this->seed();
+        config(['queue.default' => 'sync', 'services.outlook.enabled' => false]);
+        Mail::fake();
+
+        $admin = User::where('email', 'admin@socal.test')->firstOrFail();
+        $buttonDraft = Consultation::where('booking_number', 'SAMPLE-06')->firstOrFail();
+        $statusDraft = Consultation::where('booking_number', 'SAMPLE-09')->firstOrFail();
+
+        $this->actingAs($admin)
+            ->post(route('admin.consultations.cancel', $buttonDraft))
+            ->assertRedirect()
+            ->assertSessionHas('status', 'Consultation cancelled.');
+        $this->post(route('admin.consultations.statuses', $statusDraft), [
+            'status' => 'cancelled',
+            'payment_status' => 'pending',
+        ])->assertRedirect()->assertSessionHas('status', 'Consultation statuses updated.');
+
+        $this->assertSame('cancelled', $buttonDraft->fresh()->status);
+        $this->assertSame('cancelled', $statusDraft->fresh()->status);
+        Mail::assertNothingSent();
+    }
+
     public function test_admin_cancel_returns_before_outlook_and_email_processing(): void
     {
         $this->seed();

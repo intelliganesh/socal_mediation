@@ -16,7 +16,12 @@ class ProcessConsultationCancellation implements ShouldQueue
 
     public int $timeout = 120;
 
-    public function __construct(public string $consultationId) {}
+    public bool $notifyParticipants = true;
+
+    public function __construct(public string $consultationId, bool $notifyParticipants = true)
+    {
+        $this->notifyParticipants = $notifyParticipants;
+    }
 
     public function handle(
         OutlookCalendarClient $outlook,
@@ -47,6 +52,8 @@ class ProcessConsultationCancellation implements ShouldQueue
             }
         }
 
-        $cancellations->sendCancellation($consultation->refresh());
+        if ($this->notifyParticipants) {
+            $cancellations->sendCancellation($consultation->refresh());
+        }
     }
 }

@@ -233,7 +233,7 @@ class ConsultationAdminController extends Controller
         ]);
 
         if ($oldStatus !== 'cancelled') {
-            $this->finishCancellation($consultation);
+            $this->finishCancellation($consultation, $oldStatus !== 'draft');
         }
 
         return back()->with('status', 'Consultation cancelled.');
@@ -528,7 +528,7 @@ class ConsultationAdminController extends Controller
         }
 
         if ($statusBecameCancelled) {
-            $this->finishCancellation($consultation);
+            $this->finishCancellation($consultation, $oldStatus !== 'draft');
         }
 
         return back()->with('status', 'Consultation statuses updated.');
@@ -538,14 +538,14 @@ class ConsultationAdminController extends Controller
      * Frees the slot at once. Removing the Outlook event and emailing the client take several
      * seconds, so they are queued; the scheduler processes the queue every minute.
      */
-    private function finishCancellation(Consultation $consultation): void
+    private function finishCancellation(Consultation $consultation, bool $notifyParticipants): void
     {
         ExternalCalendarEvent::query()
             ->where('provider', 'outlook')
             ->where('metadata->consultation_uuid', $consultation->id)
             ->update(['is_busy' => false]);
 
-        ProcessConsultationCancellation::dispatch($consultation->id);
+        ProcessConsultationCancellation::dispatch($consultation->id, $notifyParticipants);
     }
 
     private function authorizeConsultation(Consultation $consultation): void
