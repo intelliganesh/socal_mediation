@@ -72,6 +72,7 @@ return [
     'outlook' => [
         'enabled' => env('OUTLOOK_SYNC_ENABLED', false),
         'sync_interval_minutes' => env('OUTLOOK_SYNC_INTERVAL_MINUTES', 15),
+        'show_offline_events' => env('OUTLOOK_SHOW_OFFLINE_EVENTS', false),
         // Unique name for this environment, so a sync never deletes events another environment created.
         'sync_owner' => env('OUTLOOK_SYNC_OWNER'),
         'live_connect_timeout_seconds' => env('OUTLOOK_LIVE_CONNECT_TIMEOUT_SECONDS', 2),

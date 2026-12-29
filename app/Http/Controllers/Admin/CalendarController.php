@@ -20,14 +20,15 @@ class CalendarController extends Controller
         $start = CarbonImmutable::parse($month.'-01')->startOfMonth();
         $allowedUntil = CarbonImmutable::now()->startOfMonth()->addMonths(3);
         $applicationFilter = $request->query('application');
-        $offlineOnly = $user->isAdmin() && $applicationFilter === 'offline';
+        $canShowOffline = config('services.outlook.show_offline_events') && $user->isAdmin();
+        $offlineOnly = $canShowOffline && $applicationFilter === 'offline';
         $selectedApplication = $offlineOnly ? 'offline' : ($user->hasAllApplicationAccess()
             ? (in_array($applicationFilter, ['socal', 'legal'], true) ? $applicationFilter : null)
             : $user->application);
 
         abort_if($start->greaterThan($allowedUntil), 422, 'Calendar can only show up to the next 3 months.');
 
-        $showOffline = $offlineOnly || ($user->isAdmin()
+        $showOffline = $offlineOnly || ($canShowOffline
             && blank($applicationFilter)
             && ! $request->filled('status')
             && ! $request->filled('consultation_type_id'));
@@ -80,6 +81,7 @@ class CalendarController extends Controller
             'outlookSync' => $syncStatus->summary(),
             'calendarDays' => $entries->sortBy('start')->groupBy('date')->sortKeys(),
             'offlineOnly' => $offlineOnly,
+            'canShowOffline' => $canShowOffline,
             'selectedMonth' => $start,
             'selectedApplication' => $selectedApplication,
             'selectedStatus' => $request->query('status'),

@@ -734,6 +734,17 @@ class AdminPanelTest extends TestCase
         ]);
 
         $month = ['month' => $start->format('Y-m')];
+        config(['services.outlook.show_offline_events' => false]);
+        foreach ([$month, $month + ['application' => 'offline']] as $filters) {
+            $this->actingAs($admin)->get(route('admin.calendar.index', $filters))
+                ->assertOk()
+                ->assertSee($detailsUrl)
+                ->assertDontSee('Offline Events')
+                ->assertDontSee('Office appointment')
+                ->assertDontSee('offline-event-details');
+        }
+
+        config(['services.outlook.show_offline_events' => true]);
         $this->actingAs($admin)->get(route('admin.calendar.index', $month))
             ->assertOk()
             ->assertSee('Offline Events')

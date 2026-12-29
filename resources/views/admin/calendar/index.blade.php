@@ -12,7 +12,7 @@
 
     <div class="mb-5 grid gap-3 rounded-xl border border-[#E5E7EB] bg-white p-4 sm:flex sm:flex-wrap sm:items-center sm:justify-between">
         <form class="grid gap-3 sm:flex sm:flex-wrap" method="get">
-            @if($currentUser?->hasAllApplicationAccess() || $currentUser?->isAdmin())
+            @if($currentUser?->hasAllApplicationAccess() || $canShowOffline)
                 <select class="w-full rounded-lg border border-[#E5E7EB] bg-white px-4 py-2 text-sm font-semibold sm:w-auto" name="application" aria-label="Application">
                     @if($currentUser->hasAllApplicationAccess())
                         <option value="">All Applications</option>
@@ -21,7 +21,7 @@
                     @else
                         <option value="">{{ $applicationLabel($currentUser->application) }} + Offline Events</option>
                     @endif
-                    @if($currentUser->isAdmin())
+                    @if($canShowOffline)
                         <option value="offline" @selected($offlineOnly)>Offline Events</option>
                     @endif
                 </select>
@@ -95,7 +95,7 @@
             </div>
         @endfor
     </div>
-    @if($currentUser?->isAdmin())
+    @if($canShowOffline)
         <dialog id="offline-event-details" aria-labelledby="offline-event-title" class="rounded-lg border border-[#E5E7EB] bg-white p-0 text-[#111827] shadow-lg backdrop:bg-black/40" style="position: fixed; inset: 0; margin: auto; width: min(28rem, calc(100% - 2rem)); height: fit-content; max-height: calc(100% - 2rem); overflow: auto;">
             <div class="p-5">
                 <div class="flex items-start justify-between gap-3">
