@@ -709,6 +709,69 @@ class AdminPanelTest extends TestCase
             ->assertSee('Law Office');
     }
 
+    public function test_calendar_shows_offline_outlook_events_alongside_linked_consultations(): void
+    {
+        $this->seed();
+
+        $admin = User::where('email', 'admin@socal.test')->firstOrFail();
+        $consultation = Consultation::where('booking_number', 'SAMPLE-07')->firstOrFail();
+        $start = $consultation->starts_at->copy()->startOfMonth()->addDays(2)->setTime(10, 0);
+        $detailsUrl = route('admin.consultations.show', $consultation);
+        $event = [
+            'provider' => 'outlook',
+            'starts_at' => $start,
+            'ends_at' => $start->copy()->addHour(),
+            'is_busy' => true,
+        ];
+        ExternalCalendarEvent::create($event + [
+            'external_id' => 'offline-123',
+            'title' => 'Office appointment',
+            'metadata' => ['outlook_web_link' => 'https://outlook.example.test/event', 'description' => 'Notes <for review>'],
+        ]);
+        ExternalCalendarEvent::create($event + [
+            'external_id' => 'consultation-'.$consultation->id,
+            'title' => 'Duplicate Outlook copy',
+        ]);
+
+        $month = ['month' => $start->format('Y-m')];
+        $this->actingAs($admin)->get(route('admin.calendar.index', $month))
+            ->assertOk()
+            ->assertSee('Offline Events')
+            ->assertSee('Office appointment')
+            ->assertSee('aria-controls="offline-event-details"', false)
+            ->assertSee('data-event-title="Office appointment"', false)
+            ->assertSee('data-event-start="', false)
+            ->assertSee('data-event-end="', false)
+            ->assertDontSee('data-event-description', false)
+            ->assertDontSee('Notes &lt;for review&gt;', false)
+            ->assertSee('href="'.$detailsUrl.'"', false)
+            ->assertDontSee('https://outlook.example.test/event', false)
+            ->assertDontSee('Duplicate Outlook copy');
+        $this->get(route('admin.calendar.index', $month + ['application' => 'offline', 'status' => 'cancelled']))
+            ->assertOk()
+            ->assertSee('Office appointment')
+            ->assertDontSee($detailsUrl);
+        $this->get(route('admin.calendar.index', $month + ['application' => 'legal']))
+            ->assertOk()
+            ->assertSee($detailsUrl)
+            ->assertDontSee('Office appointment');
+
+        $scopedAdmin = User::factory()->create(['role' => 'admin', 'application' => 'legal']);
+        $this->actingAs($scopedAdmin)->get(route('admin.calendar.index', $month + ['application' => 'offline']))
+            ->assertOk()
+            ->assertSee('Office appointment')
+            ->assertDontSee($detailsUrl);
+
+        foreach (['legal', null] as $application) {
+            $user = User::factory()->create(['role' => 'user', 'application' => $application]);
+            $this->actingAs($user)->get(route('admin.calendar.index', $month + ['application' => 'offline']))
+                ->assertOk()
+                ->assertSee($detailsUrl)
+                ->assertDontSee('Offline Events')
+                ->assertDontSee('Office appointment');
+        }
+    }
+
     public function test_calendar_can_be_filtered_by_status(): void
     {
         $this->seed();
@@ -734,7 +797,7 @@ class AdminPanelTest extends TestCase
         $this->actingAs($admin)
             ->get(route('admin.calendar.index', ['month' => $month, 'status' => 'cancelled']))
             ->assertOk()
-            ->assertViewHas('consultations', fn ($consultations) => $consultations->pluck('booking_number')->all() === ['FILTER-CANCELLED-001']);
+            ->assertViewHas('calendarDays', fn ($days) => $days->collapse()->pluck('consultation.booking_number')->all() === ['FILTER-CANCELLED-001']);
     }
 
     public function test_cancelled_consultation_text_is_struck_out_in_calendar(): void
@@ -873,6 +936,7 @@ class AdminPanelTest extends TestCase
             'value' => [[
                 'id' => 'shared-page-two-event',
                 'subject' => 'Updated Outlook meeting',
+                'body' => ['contentType' => 'html', 'content' => '<p>Review &amp; discuss</p><p>Next steps</p>'],
                 'showAs' => 'busy',
                 'webLink' => 'https://outlook.office.com/updated',
                 'start' => [
@@ -893,6 +957,8 @@ class AdminPanelTest extends TestCase
         ]);
 
         app(OutlookCalendarClient::class)->syncCurrentWindow();
+
+        $this->assertArrayNotHasKey('description', ExternalCalendarEvent::where('external_id', 'shared-page-two-event')->firstOrFail()->metadata);
 
         $this->assertDatabaseHas('external_calendar_events', [
             'provider' => 'outlook',

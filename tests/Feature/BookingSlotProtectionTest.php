@@ -438,7 +438,9 @@ class BookingSlotProtectionTest extends TestCase
         $reads = collect(Http::recorded())->map(fn ($pair) => urldecode($pair[0]->url()))->filter(fn ($url) => str_contains($url, '/calendarView'));
         $this->assertCount(3, $reads, 'booking, sync and slot check each read the calendar');
         foreach ($reads as $url) {
-            $this->assertStringContainsString('$select=id,subject,start,end,showAs,isCancelled,webLink,createdDateTime,lastModifiedDateTime,changeKey', $url);
+            parse_str(parse_url($url, PHP_URL_QUERY), $query);
+            $fields = 'id,subject,start,end,showAs,isCancelled,webLink,createdDateTime,lastModifiedDateTime,changeKey';
+            $this->assertSame($fields, $query['$select']);
             $this->assertStringContainsString('$expand=singleValueExtendedProperties', $url);
         }
         $this->assertCount(1, $this->outlook, 'the booking event must still be recognised as the app\'s own');
