@@ -269,6 +269,24 @@ class IntegrationToggleTest extends TestCase
     public function test_outlook_event_payloads_include_the_correct_client_name_and_phone(): void
     {
         $this->seed();
+        config([
+            'services.outlook.enabled' => true,
+            'services.outlook.tenant_id' => 'tenant-id',
+            'services.outlook.client_id' => 'client-id',
+            'services.outlook.client_secret' => 'client-secret',
+            'services.outlook.login_base_url' => 'https://login.microsoftonline.com',
+            'services.outlook.base_url' => 'https://graph.microsoft.com/v1.0',
+            'services.outlook.user_id' => 'shared@example.com',
+            'services.outlook.calendar_id' => 'shared-calendar',
+        ]);
+        $eventUrl = 'https://graph.microsoft.com/v1.0/users/shared%40example.com/calendars/shared-calendar/events';
+        Http::fake([
+            'https://login.microsoftonline.com/tenant-id/oauth2/v2.0/token' => Http::response(['access_token' => 'graph-token']),
+            $eventUrl => Http::sequence()
+                ->push(['id' => 'regular-event'], 201)
+                ->push(['id' => 'intro-primary-event'], 201)
+                ->push(['id' => 'intro-guest-event'], 201),
+        ]);
 
         $outlook = app(OutlookCalendarClient::class);
         $consultation = Consultation::with('type')
@@ -281,10 +299,7 @@ class IntegrationToggleTest extends TestCase
             'primary_phone' => '(555) 010-4400',
         ]);
 
-        $consultationBody = $outlook->consultationEventPayload($consultation->refresh())['body']['content'];
-
-        $this->assertStringContainsString('Primary Client: Primary Client', $consultationBody);
-        $this->assertStringContainsString('Phone: +1 (555) 010-4400', $consultationBody);
+        $outlook->syncBookingHold($consultation->refresh());
 
         $freeIntro = Consultation::with(['type', 'participants'])
             ->where('booking_number', 'SAMPLE-01')
@@ -295,16 +310,45 @@ class IntegrationToggleTest extends TestCase
             'last_name' => 'Caller',
             'phone_country' => '+1',
             'phone' => '(555) 010-1500',
+            'scheduling_status' => 'scheduled',
             'scheduled_starts_at' => $freeIntro->starts_at,
             'scheduled_ends_at' => $freeIntro->ends_at,
             'scheduled_timezone' => $freeIntro->timezone,
         ]);
 
-        $participantBody = $outlook->participantSlotEventPayload(
-            $participant->refresh()->load('consultation.type')
-        )['body']['content'];
+        $guest = $freeIntro->participants()->create([
+            'first_name' => 'Guest',
+            'last_name' => 'Caller',
+            'email' => 'intro.guest@example.test',
+            'phone_country' => '+1',
+            'phone' => '(555) 010-1600',
+            'scheduling_status' => 'scheduled',
+            'scheduled_starts_at' => $freeIntro->starts_at->copy()->addHour(),
+            'scheduled_ends_at' => $freeIntro->ends_at->copy()->addHour(),
+            'scheduled_timezone' => $freeIntro->timezone,
+        ]);
 
-        $this->assertStringContainsString('Client: Intro Caller', $participantBody);
-        $this->assertStringContainsString('Phone: +1 (555) 010-1500', $participantBody);
+        $outlook->syncParticipantSlot($participant->refresh());
+        $outlook->syncParticipantSlot($guest);
+
+        $requests = Http::recorded(fn ($request) => $request->method() === 'POST' && $request->url() === $eventUrl);
+        $this->assertCount(3, $requests);
+        $subjects = $requests->map(fn ($pair) => $pair[0]['subject'])->values()->all();
+        $this->assertSame([
+            '[HOLD] '.$consultation->booking_number.' - '.$consultation->type->name.' - Primary Client',
+            $freeIntro->booking_number.' - '.$freeIntro->type->name.' - Intro Caller',
+            $freeIntro->booking_number.' - '.$freeIntro->type->name.' - Guest Caller',
+        ], $subjects);
+        [$regularBody, $primaryBody, $guestBody] = $requests
+            ->map(fn ($pair) => $pair[0]['body']['content'])->values()->all();
+
+        $this->assertStringContainsString('Primary Client: Primary Client', $regularBody);
+        $this->assertStringContainsString('Phone: +1 (555) 010-4400', $regularBody);
+        $this->assertStringContainsString('Client: Intro Caller', $primaryBody);
+        $this->assertStringContainsString('Phone: +1 (555) 010-1500', $primaryBody);
+        $this->assertStringNotContainsString('010-1600', $primaryBody);
+        $this->assertStringContainsString('Client: Guest Caller', $guestBody);
+        $this->assertStringContainsString('Phone: +1 (555) 010-1600', $guestBody);
+        $this->assertStringNotContainsString('010-1500', $guestBody);
     }
 }

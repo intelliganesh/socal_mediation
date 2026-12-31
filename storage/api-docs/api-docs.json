@@ -359,7 +359,7 @@
                                         ]
                                     },
                                     "payment_participant_emails": {
-                                        "description": "For split payments, omit this field to split across all participants, or pass selected participant emails.",
+                                        "description": "Required for split payments. Pass only the email addresses of participants selected to pay.",
                                         "type": "array",
                                         "items": {
                                             "type": "string",
@@ -403,6 +403,9 @@
                     },
                     "422": {
                         "description": "Validation failed, invalid service name, unavailable slot, or invalid payment split"
+                    },
+                    "503": {
+                        "description": "Live Outlook availability could not be verified"
                     }
                 }
             }
@@ -482,6 +485,9 @@
                     },
                     "422": {
                         "description": "Unavailable slot, inactive booking, or validation failed"
+                    },
+                    "503": {
+                        "description": "Live Outlook availability could not be verified"
                     }
                 }
             }
@@ -620,6 +626,9 @@
                     },
                     "422": {
                         "description": "Invalid token, unavailable slot, or unsupported consultation type"
+                    },
+                    "503": {
+                        "description": "Live Outlook availability could not be verified"
                     }
                 }
             }
@@ -794,13 +803,16 @@
                                         },
                                         "message": {
                                             "type": "string",
-                                            "example": "Another appointment from 10:00 AM to 10:30 AM conflicts with your selected time, 9:00 AM to 1:00 PM. Please choose another start time."
+                                            "example": "Another appointment from 10:00 AM to 10:30 AM conflicts with your selected time, 9:00 AM to 1:00 PM. Please choose another start time. The next available start time is Sep 10, 2026 at 12:00 PM."
                                         }
                                     },
                                     "type": "object"
                                 }
                             }
                         }
+                    },
+                    "503": {
+                        "description": "Live Outlook availability could not be verified"
                     }
                 }
             }
@@ -874,11 +886,8 @@
                             }
                         }
                     },
-                    "404": {
-                        "description": "Payment request not found"
-                    },
                     "422": {
-                        "description": "Payment reference is missing or confirmation is invalid"
+                        "description": "Payment reference is missing, invalid, or confirmation could not be verified"
                     }
                 }
             }
@@ -1958,7 +1967,7 @@
                     "Payments"
                 ],
                 "summary": "Receive the Hosted Payment Page browser return",
-                "description": "Configure this URL in the Converge Hosted Payment Page profile. The callback is stored and processed immediately, then the browser is redirected without waiting for XML transaction verification.",
+                "description": "Configure this URL in the Converge Hosted Payment Page profile. The callback is recorded as untrusted, verified immediately through Converge XML transaction lookup, and redirected to pending if verification is unavailable or delayed.",
                 "operationId": "526152755b7981cb7f8ad10c8497e84d",
                 "requestBody": {
                     "required": true,
@@ -2000,11 +2009,8 @@
                     "302": {
                         "description": "Redirect to the signed payment status page"
                     },
-                    "404": {
-                        "description": "Payment request not found"
-                    },
                     "422": {
-                        "description": "Payment reference missing"
+                        "description": "Payment reference is missing or invalid"
                     }
                 }
             }

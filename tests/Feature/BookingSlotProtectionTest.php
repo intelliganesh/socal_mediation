@@ -598,7 +598,7 @@ class BookingSlotProtectionTest extends TestCase
         $booking = $this->book('2026-09-14T10:00:00');
 
         $hold = array_values($this->outlook)[0];
-        $this->assertSame('[HOLD] '.$booking->booking_number.' - Professional Consultation', $hold['subject']);
+        $this->assertSame('[HOLD] '.$booking->booking_number.' - Professional Consultation - Slot Client', $hold['subject']);
         $this->assertSame('2026-09-14T10:00:00', $hold['start']['dateTime']);
         $this->assertStringContainsString('Primary Client: Slot Client', $hold['body']['content']);
         $this->assertStringContainsString('Email: '.$booking->primary_email, $hold['body']['content']);

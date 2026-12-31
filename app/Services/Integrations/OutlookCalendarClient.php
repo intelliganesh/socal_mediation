@@ -441,7 +441,7 @@ class OutlookCalendarClient
     }
 
     /**
-     * Moves the event already tracked for a booking (including a [HOLD]) to the booking's current time.
+     * Updates the title and timing of the event already tracked for a booking (including a [HOLD]).
      * Never creates an event; returns null when the booking has none.
      */
     public function refreshTrackedConsultationEvent(Consultation $consultation, string $source): ?ExternalCalendarEvent
@@ -451,20 +451,25 @@ class OutlookCalendarClient
 
         if ($existing === null
             || $consultation->starts_at === null
-            || $consultation->ends_at === null
-            || $this->hasSameTimes($existing, $consultation)) {
+            || $consultation->ends_at === null) {
             return $existing;
         }
 
         $consultation->loadMissing(['type', 'professional']);
         $isHold = (bool) ($existing->metadata['is_hold'] ?? false);
+        $showHoldPrefix = (bool) ($existing->metadata['hold_prefix_visible'] ?? $isHold);
+
+        if ($this->hasSameTimes($existing, $consultation)
+            && $existing->title === $this->consultationEventSubject($consultation, $showHoldPrefix)) {
+            return $existing;
+        }
 
         try {
             return $this->syncConsultationToCalendar(
                 $consultation,
                 $source,
                 $isHold,
-                (bool) ($existing->metadata['hold_prefix_visible'] ?? $isHold),
+                $showHoldPrefix,
             );
         } catch (\Throwable $exception) {
             throw new \RuntimeException('Outlook event could not be moved: '.$exception->getMessage(), previous: $exception);
@@ -895,7 +900,7 @@ class OutlookCalendarClient
         $outlookTimezone = $this->outlookTimezone($timezone);
 
         return [
-            'subject' => ($isHold ? '[HOLD] ' : '').$consultation->booking_number.' - '.$consultation->type->name,
+            'subject' => $this->consultationEventSubject($consultation, $isHold),
             'body' => [
                 'contentType' => 'Text',
                 'content' => $body,
@@ -916,6 +921,18 @@ class OutlookCalendarClient
         ];
     }
 
+    private function consultationEventSubject(Consultation $consultation, bool $isHold): string
+    {
+        $clientName = trim($consultation->primary_first_name.' '.$consultation->primary_last_name) ?: 'Client';
+
+        return ($isHold ? '[HOLD] ' : '').$this->bookingEventSubject($consultation, $clientName);
+    }
+
+    private function bookingEventSubject(Consultation $consultation, string $participantName): string
+    {
+        return $consultation->booking_number.' - '.$consultation->type->name.' - '.$participantName;
+    }
+
     public function participantSlotEventPayload(ConsultationParticipant $participant): array
     {
         $participant->loadMissing(['consultation.type']);
@@ -933,7 +950,7 @@ class OutlookCalendarClient
         $outlookTimezone = $this->outlookTimezone($timezone);
 
         return [
-            'subject' => $consultation->booking_number.' - '.$participantName.' - '.$consultation->type->name,
+            'subject' => $this->bookingEventSubject($consultation, $participantName),
             'body' => [
                 'contentType' => 'Text',
                 'content' => $body,
